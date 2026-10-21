@@ -1,6 +1,11 @@
 {
   "name": "oldbook-workbench",
   "version": "0.1.0",
+  "productName": "诗笺",
+  "description": "古籍书页识别与诗文校订桌面工具",
+  "author": "Shijian Contributors",
+  "repository": "https://github.com/vivi-shiki/shijian-workbench",
+  "main": "packages/oldbook-desktop/src/main.mjs",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,8 +14,10 @@
     "api:dev": "node --watch --watch-preserve-output packages/oldbook-server/src/index.mjs",
     "web": "vite --config packages/oldbook-review/vite.config.js --host 127.0.0.1",
     "build": "vite build --config packages/oldbook-review/vite.config.js",
+    "desktop:start": "npm run build && electron .",
+    "desktop:package": "npm run build && electron-forge make --platform win32 --arch x64",
     "test": "node --test packages/oldbook-core/test/*.test.mjs packages/oldbook-review/test/*.test.mjs",
-    "test:desktop": "node --test packages/oldbook-desktop/test/*.test.mjs",
+    "test:desktop": "node node_modules/electron/install.js && node --test packages/oldbook-desktop/test/*.test.mjs",
     "test:ocr": "python -m unittest discover -s packages/oldbook-cli/test/ocr -v",
     "ebook:generate": "node packages/oldbook-cli/src/ebook.mjs generate",
     "ebook:evaluate": "node packages/oldbook-cli/src/ebook.mjs evaluate",
@@ -41,11 +48,18 @@
     "@napi-rs/canvas": "^1.0.13",
     "@vitejs/plugin-react": "^6.1.1",
     "concurrently": "^9.2.1",
+    "electron-squirrel-startup": "^1.0.1",
     "express": "^5.2.1",
     "lucide-react": "^0.562.0",
     "pdfjs-dist": "^6.4.299",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
+    "update-electron-app": "^3.3.0",
     "vite": "^8.0.0"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "^8.0.1",
+    "@electron-forge/maker-squirrel": "^8.0.1",
+    "electron": "^45.0.0"
   }
 }

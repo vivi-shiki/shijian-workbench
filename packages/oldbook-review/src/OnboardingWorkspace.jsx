@@ -85,7 +85,7 @@ export default function OnboardingWorkspace({ onCreated, onClose }) {
         <button type="button" onClick={() => move(index, -1)} disabled={busy || index === 0} aria-label="上移"><ArrowUp size={14} /></button>
         <button type="button" onClick={() => move(index, 1)} disabled={busy || index === sources.length - 1} aria-label="下移"><ArrowDown size={14} /></button>
       </li>)}</ol> : null}
-      {plan ? <p className="onboarding-plan">共 {plan.page_count} 页 · 输入文件 {Math.ceil(plan.input_bytes / 1048576)} MB · 预计至少需要 {Math.ceil(plan.required_bytes / 1048576)} MB 空间 · {plan.estimated_seconds == null ? "处理时间暂无法估计" : `预计 ${Math.ceil(plan.estimated_seconds / 60)} 分钟`}</p> : null}
+      {plan ? <p className="onboarding-plan">共 {plan.page_count} 页 · 输入文件 {Math.ceil(plan.input_bytes / 1048576)} MB · 预计至少需要 {Math.ceil(plan.required_bytes / 1048576)} MB 空间 · {plan.estimated_seconds == null ? `导入约 ${Math.max(1, Math.ceil(plan.page_count * 3 / 60))} 分钟（按每页约 3 秒估算）` : `导入预计 ${Math.max(1, Math.ceil(plan.estimated_seconds / 60))} 分钟`}</p> : null}
       <div className="onboarding-actions"><button type="button" onClick={preview} disabled={!sources.length || busy}>查看导入预览</button>
         <button type="button" onClick={create} disabled={!plan || !title.trim() || busy}><FilePlus2 size={16} />创建项目</button></div>
     </section>

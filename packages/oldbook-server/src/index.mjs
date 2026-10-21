@@ -13,6 +13,7 @@ import { planEntryRevision, assertSingleEntryCandidate } from "../../oldbook-cor
 import { JobQueue, summarizeProject, estimateModelCost } from "../../oldbook-core/src/desktop-jobs.mjs";
 import { createProjectBackup, verifyProjectBackup, restoreProjectBackup,
   pruneBackups } from "../../oldbook-core/src/desktop-portability.mjs";
+import { createApiAccessPolicy } from "../../oldbook-core/src/desktop-shell-policy.mjs";
 import { previewSources, createImportedProject, createSampleProject, checkModelConnection,
   createSourceAdapters } from "../../oldbook-core/src/desktop-onboarding.mjs";
 
@@ -49,9 +50,38 @@ const jobQueue = new JobQueue({ directory: path.join(projectsRoot, ".desktop-job
 } });
 
 const app = express();
+const desktopToken = process.env.OLDBOOK_DESKTOP_TOKEN || null;
+let desktopOrigin = null;
+app.use((req, res, next) => {
+  if (!desktopToken) return next();
+  const authenticated = req.get("x-oldbook-session") === desktopToken &&
+    req.get("x-oldbook-origin") === desktopOrigin;
+  if (!authenticated) return res.status(403).json({ error: "Desktop session required" });
+  res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'");
+  if (req.path.startsWith("/api/") || req.path.startsWith("/data/")) {
+    const policy = createApiAccessPolicy({ token: desktopToken, origin: desktopOrigin });
+    if (!policy.authorize({ origin: req.get("x-oldbook-origin"),
+      headers: { "x-oldbook-session": req.get("x-oldbook-session") },
+      pathname: req.originalUrl.split("?")[0], method: req.method })) {
+      return res.status(403).json({ error: "Desktop path denied" });
+    }
+  }
+  next();
+});
 app.use(express.json({ limit: "50mb" }));
-app.use("/data/projects", express.static(projectsRoot));
-app.use("/data", express.static(path.join(rootDir, "data")));
+if (desktopToken) {
+  app.get("/data/projects/:projectId/pages/:filename", (req, res) => {
+    const projectId = safeProjectId(req.params.projectId);
+    const filename = req.params.filename;
+    if (!/^[a-z0-9][a-z0-9._-]*\.(png|jpe?g|webp|bmp|tiff?)$/i.test(filename)) {
+      return res.status(404).end();
+    }
+    res.sendFile(path.join(projectsRoot, projectId, "pages", filename));
+  });
+} else {
+  app.use("/data/projects", express.static(projectsRoot));
+  app.use("/data", express.static(path.join(rootDir, "data")));
+}
 
 function safeProjectId(projectId) {
   const id = projectId;
@@ -261,6 +291,16 @@ app.post("/api/onboarding/model-check", async (req, res) => {
   res.json(await checkModelConnection({ baseUrl: req.body?.baseUrl, apiKey: req.body?.apiKey }));
 });
 
+app.post("/api/desktop/model-settings", async (req, res) => {
+  if (!desktopToken) throw Object.assign(new Error("Desktop session required"), { status: 403 });
+  const result = await checkModelConnection({ baseUrl: req.body?.baseUrl, apiKey: req.body?.apiKey });
+  if (!result.ok) return res.status(400).json(result);
+  process.env.SILICONFLOW_API_KEY = req.body.apiKey;
+  process.env.SILICONFLOW_BASE_URL = req.body.baseUrl;
+  if (req.body.model) process.env.SILICONFLOW_MODEL = req.body.model;
+  res.json({ ok: true });
+});
+
 app.post("/api/backups/verify", async (req, res) => {
   if (typeof req.body?.backup_file !== "string" || !req.body.backup_file) {
     throw Object.assign(new Error("请选择备份包"), { status: 400 });
@@ -279,10 +319,10 @@ app.post("/api/backups/restore", async (req, res) => {
 app.post("/api/projects/:projectId/backup", async (req, res) => {
   const projectId = safeProjectId(req.params.projectId);
   await store.index(projectId);
-  const backupDir = path.join(projectsRoot, ".backups");
+  const backupDir = path.join(projectsRoot, ".backups", projectId);
   const automatic = !req.body?.output_file;
   const outputFile = automatic
-    ? path.join(backupDir, `${projectId}-${new Date().toISOString().replace(/[:.]/g, "-")}.shijian`)
+    ? path.join(backupDir, `${new Date().toISOString().replace(/[:.]/g, "-")}.shijian`)
     : path.resolve(req.body.output_file);
   const created = await createProjectBackup({ projectDirectory: path.join(projectsRoot, projectId), outputFile });
   if (automatic) await pruneBackups({ directory: backupDir, keep: 5 });
@@ -568,12 +608,17 @@ async function handleExport(req, res) {
 app.post("/api/export", handleExport);
 app.post("/api/projects/:projectId/export", handleExport);
 
+app.use(express.static(path.join(rootDir, "dist"), { index: ["index.html"] }));
+
 app.use((error, _req, res, _next) => {
   res.status(error.status || 500).json({ error: error.message });
 });
 
 await jobQueue.recoverInterrupted();
-app.listen(3100, "127.0.0.1", () => {
-  console.log("API listening on http://127.0.0.1:3100");
+const serverPort = process.env.OLDBOOK_PORT === undefined ? 3100 : Number(process.env.OLDBOOK_PORT);
+const server = app.listen(serverPort, "127.0.0.1", () => {
+  const actualPort = server.address().port;
+  desktopOrigin = `http://127.0.0.1:${actualPort}`;
+  console.log(`API listening on ${desktopOrigin}`);
   historyStore.startMonitoring();
 });
