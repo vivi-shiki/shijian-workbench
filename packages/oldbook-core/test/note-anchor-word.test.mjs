@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+
+// Glossed-word placement is an opt-in extra since 2026-12-02.
+process.env.OLDBOOK_GLOSSED_NOTES = "1";
 import { attachLayoutPositions, ebookPromptRules, emptyEbook, mergeGenerated } from "../src/ebook-store.mjs";
 
 // R4.3: in lines mode the model names the glossed word (notes[].anchor) and

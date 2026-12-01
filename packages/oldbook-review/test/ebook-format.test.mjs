@@ -92,13 +92,10 @@ test("page placement: notes without a page position keep their recorded position
   assert.deepEqual(notePlacementPosition(dualNotes[0]), dualNotes[0].layout_position);
 });
 
-// R5.3 (Vivi, 2026-12-02): notes are never inserted inside a sentence; in page
-// placement a note printed mid-line goes to the end of that sentence, before
-// its closing punctuation.
-test("page placement: a note printed inside a sentence moves to that sentence's end", () => {
-  const notes = [{ text: "一作微", position: { field: "lines", line: 1, offset: 5 }, layout_position: { field: "lines", line: 1, offset: 5 } }];
+// R5.3 (Vivi, 2026-12-02 01:19): faithful to the book — a note printed inside
+// a sentence stays exactly there in page placement.
+test("page placement: a note printed inside a sentence stays where it is printed", () => {
+  const notes = [{ text: "一作微", position: { field: "lines", line: 1, offset: 7 }, layout_position: { field: "lines", line: 1, offset: 5 } }];
   assert.deepEqual(annotatedTextSegments("花外遷延惟見影，", notes, "lines", 1),
-    [{ text: "花外遷延惟見影" }, { noteNumber: 1 }, { text: "，" }]);
-  assert.deepEqual(annotatedTextSegments("花外遷延惟見影，", notes, "lines", 1, "glossed"),
     [{ text: "花外遷延惟" }, { noteNumber: 1 }, { text: "見影，" }]);
 });
