@@ -881,18 +881,38 @@ export function buildEbookPrompt(documentTitle, pageBundles, previousEntries, le
   ].join("\n");
 }
 
-async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens }) {
+function envFlag(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === "") return fallback;
+  return !/^(0|false|no|off)$/iu.test(String(value).trim());
+}
+
+function envPositiveInt(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
+const MIN_ANSWER_TOKENS = 4096;
+
+export function siliconFlowGenerationConfig(env = process.env) {
+  const enableThinking = envFlag(env.SILICONFLOW_ENABLE_THINKING, true);
+  const thinkingBudget = enableThinking ? envPositiveInt(env.SILICONFLOW_THINKING_BUDGET) || 8192 : null;
+  const requested = envPositiveInt(env.SILICONFLOW_MAX_TOKENS) || (enableThinking ? 16384 : 8192);
+  const maxTokens = enableThinking ? Math.max(requested, thinkingBudget + MIN_ANSWER_TOKENS) : Math.max(1024, requested);
+  return { enable_thinking: enableThinking, thinking_budget: thinkingBudget, max_tokens: maxTokens };
+}
+
+export function buildSiliconFlowRequestVariants({ model, messages, max_tokens: maxTokens, enable_thinking: enableThinking = false, thinking_budget: thinkingBudget = null }) {
+  const common = { model, messages, temperature: 0.1, max_tokens: maxTokens, enable_thinking: Boolean(enableThinking) };
+  if (enableThinking && thinkingBudget) common.thinking_budget = thinkingBudget;
+  return [{ ...common, response_format: { type: "json_object" } }, common];
+}
+
+async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens, generation = siliconFlowGenerationConfig() }) {
   const endpoint = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
-  const common = {
-    model,
-    messages,
-    temperature: 0.1,
-    max_tokens: maxTokens
-  };
-  const variants = [
-    { ...common, enable_thinking: false, response_format: { type: "json_object" } },
-    common
-  ];
+  const variants = buildSiliconFlowRequestVariants({
+    model, messages, ...generation,
+    max_tokens: Math.max(maxTokens || 0, generation.max_tokens)
+  });
   let lastError;
 
   for (let variantIndex = 0; variantIndex < variants.length; variantIndex += 1) {
@@ -1110,7 +1130,8 @@ export class EbookStore {
       model: process.env.SILICONFLOW_MODEL || DEFAULT_MODEL,
       chunk_size: DEFAULT_CHUNK_SIZE,
       context_overlap: DEFAULT_CONTEXT_OVERLAP,
-      ...warningOnlyGenerationPolicy()
+      ...warningOnlyGenerationPolicy(),
+      generation: siliconFlowGenerationConfig()
     };
   }
 
@@ -1285,7 +1306,7 @@ export class EbookStore {
         apiKey: process.env.SILICONFLOW_API_KEY,
         baseUrl: config.base_url,
         model,
-        maxTokens: Math.max(1024, Number(process.env.SILICONFLOW_MAX_TOKENS) || 8192),
+        maxTokens: siliconFlowGenerationConfig().max_tokens,
         messages
       });
       let parsed;
@@ -1598,7 +1619,7 @@ export class EbookStore {
               apiKey: process.env.SILICONFLOW_API_KEY,
               baseUrl: config.base_url,
               model,
-              maxTokens: Math.max(16384, Number(process.env.SILICONFLOW_MAX_TOKENS) || 0),
+              maxTokens: Math.max(16384, siliconFlowGenerationConfig().max_tokens),
               projectId: id,
               documentTitle: project.source?.book_title || project.title,
               document,
@@ -1635,7 +1656,7 @@ export class EbookStore {
             apiKey: process.env.SILICONFLOW_API_KEY,
             baseUrl: config.base_url,
             model,
-            maxTokens: Math.max(1024, Number(process.env.SILICONFLOW_MAX_TOKENS) || 8192),
+            maxTokens: siliconFlowGenerationConfig().max_tokens,
             messages
           });
           let parsed;
