@@ -162,6 +162,39 @@ export function sentenceEndOffset(line) {
   return end;
 }
 
+function codePointEnds(source, word) {
+  const text = [...source];
+  const chars = [...word];
+  const ends = [];
+  for (let start = 0; start + chars.length <= text.length; start += 1) {
+    if (chars.every((character, index) => character === text[start + index])) ends.push(start + chars.length);
+  }
+  return ends;
+}
+
+// The glossed word the model names, searched in the line the note sits after
+// first (the occurrence nearest before the note), then in earlier lines
+// (nearest first), then in later ones.
+function locateAnchorWord(entry, anchor, layout) {
+  const word = asText(anchor).replace(/[\p{P}\s]/gu, "");
+  const lines = entry.lines || [];
+  if (!word || !lines.length) return null;
+  const own = codePointEnds(asText(lines[layout.line - 1]), word);
+  if (own.length) {
+    const before = own.filter(end => end <= layout.offset);
+    return { field: "lines", line: layout.line, offset: before.length ? before[before.length - 1] : own[0] };
+  }
+  for (let index = layout.line - 2; index >= 0; index -= 1) {
+    const ends = codePointEnds(asText(lines[index]), word);
+    if (ends.length) return { field: "lines", line: index + 1, offset: ends[ends.length - 1] };
+  }
+  for (let index = layout.line; index < lines.length; index += 1) {
+    const ends = codePointEnds(asText(lines[index]), word);
+    if (ends.length) return { field: "lines", line: index + 1, offset: ends[0] };
+  }
+  return null;
+}
+
 function defaultNotePosition(entry) {
   if (asText(entry.title)) return { field: "title", offset: [...asText(entry.title)].length };
   if (asText(entry.series?.title)) return { field: "series", offset: [...asText(entry.series.title)].length };
@@ -201,8 +234,14 @@ function normalizeGeneratedNotes(value, entry) {
     const candidate = normalizeNotePosition(note.candidate_position);
     const candidateFits = candidate && positionFitsEntry(candidate, entry) ? candidate : null;
     const programPosition = candidateFits || sentenceEnd;
-    const position = requested && positionFitsEntry(requested, entry) ? requested
-      : asText(note.marker) ? locateMarker(entry, note.marker) : programPosition || locateMarker(entry, note.marker);
+    // With a page position (lines mode) the program places the mark: after the
+    // word the model names, else its own candidate, else the sentence end. The
+    // model's offsets are not used there, because models miscount characters.
+    const marker = asText(note.marker) || asText(note.anchor);
+    const position = layoutFits && layout.field === "lines"
+      ? locateAnchorWord(entry, note.anchor, layout) || programPosition
+      : requested && positionFitsEntry(requested, entry) ? requested
+        : marker ? locateMarker(entry, marker) : programPosition || locateMarker(entry, marker);
     return position ? [{ position, text: asText(note.text), ...layoutPosition,
       ...(programPosition ? { program_position: programPosition } : {}) }] : [];
   });
@@ -802,7 +841,7 @@ export function checkLinesAgainstLayout(payload, pageBundles) {
   return warnings;
 }
 
-const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。纸面位置由程序另记为 layout_position，你不必输出。notes[].position 只记录语义位置：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），把 position 挂在该词语之后。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段，term_after 为它所在正文段，term_offset 为该词结束处）：确认无误就挂在该词之后，不对就依注文内容改挂；一条注涉及多个词语时挂在注文最先提到的那个。“某一作某”这类校勘注是例外：挂在被校的那个字或词之后，哪怕只有一个字。找不到具体被注词语时，挂在纸面所跟那一句的句末（句末标点之前）。";
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
 
 function baseRuleTexts() {
   return [
