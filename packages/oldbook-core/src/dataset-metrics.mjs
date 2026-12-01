@@ -3,6 +3,7 @@
 
 import { buildBookLayout } from "./layout-lines.mjs";
 import { alignChars, alignPageOcr, bestSubstringMatch } from "./ocr-alignment.mjs";
+import { foldVariants } from "./variant-chars.mjs";
 
 const strictChars = value => String(value ?? "").replace(/[\p{P}\p{Z}\p{S}\s]/gu, "");
 const han = value => Array.from(String(value ?? "")).filter(char => /\p{Script=Han}/u.test(char)).join("");
@@ -150,6 +151,12 @@ export function evaluateCandidate(candidate, gold) {
       main: characterErrorRate(cand.main, ref.main),
       notes: characterErrorRate(cand.notes, ref.notes),
       all: characterErrorRate(cand.main + cand.notes, ref.main + ref.notes)
+    },
+    // Same as strict, after folding orthographic variants (see variant-chars.mjs).
+    normalized_cer: {
+      main: characterErrorRate(foldVariants(cand.main), foldVariants(ref.main)),
+      notes: characterErrorRate(foldVariants(cand.notes), foldVariants(ref.notes)),
+      all: characterErrorRate(foldVariants(cand.main + cand.notes), foldVariants(ref.main + ref.notes))
     },
     main_note_confusion: {
       note_chars_in_main: misplacedChars(cand.main, goldNotes, goldMain),

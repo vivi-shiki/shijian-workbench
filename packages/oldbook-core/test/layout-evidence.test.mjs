@@ -70,3 +70,10 @@ test("R2.6 the retry prompt explains note_text_in_lines", async () => {
   assert.match(prompt, /note_text_in_lines 表示/);
   assert.match(prompt, /"lines":\[2\]/);
 });
+
+test("a ProjectStore view of a PP-OCR result counts as line-level", () => {
+  const view = { active_result_id: "pp-ocrv6", workflow: { ocr_provider: "pp-ocrv6" },
+    results: [{ id: "paddleocr-vl", provider: "paddleocr-vl" }, { id: "pp-ocrv6", provider: "pp-ocrv6", model: "PP-OCRv6_medium" }], pages: [] };
+  assert.equal(isLineLevelResult(view), true);
+  assert.equal(isLineLevelResult({ ...view, active_result_id: "paddleocr-vl", workflow: { ocr_provider: "paddleocr-vl" } }), false);
+});

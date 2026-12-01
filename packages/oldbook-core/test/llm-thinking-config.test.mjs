@@ -43,5 +43,11 @@ test("R1.1 disabled thinking sends enable_thinking false and no budget", () => {
 
 test("R1.1 run manifests can record the effective generation config", () => {
   const config = siliconFlowGenerationConfig({});
-  assert.deepEqual(Object.keys(config).sort(), ["enable_thinking", "max_tokens", "thinking_budget"]);
+  assert.deepEqual(Object.keys(config).sort(), ["enable_thinking", "max_tokens", "thinking_budget", "timeout_ms"]);
+});
+
+test("request timeout defaults to 480 s and is configurable", () => {
+  assert.equal(siliconFlowGenerationConfig({}).timeout_ms, 480000);
+  assert.equal(siliconFlowGenerationConfig({ SILICONFLOW_TIMEOUT_MS: "600000" }).timeout_ms, 600000);
+  assert.equal(siliconFlowGenerationConfig({ SILICONFLOW_TIMEOUT_MS: "abc" }).timeout_ms, 480000);
 });

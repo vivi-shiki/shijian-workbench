@@ -85,3 +85,12 @@ test("eval: a note on the wrong line is an aligned line miss", () => {
   assert.equal(report.note_lines.aligned_line, 0);
   assert.equal(report.note_lines.aligned_position, 0);
 });
+
+test("normalized CER folds orthographic variants but keeps distinct characters apart", async () => {
+  const { evaluateCandidate } = await import("../src/dataset-metrics.mjs");
+  const gold = { entries: [{ lines: ["囘首歷歷已"], notes: [] }] };
+  const cand = { entries: [{ lines: ["回首歴歷巳"], notes: [] }] };
+  const result = evaluateCandidate(cand, gold);
+  assert.equal(result.strict_cer.main, 0.6);
+  assert.equal(result.normalized_cer.main, 0.2, "only 巳/已 remains an error");
+});

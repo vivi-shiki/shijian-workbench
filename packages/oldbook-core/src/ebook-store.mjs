@@ -8,6 +8,8 @@ import { atomicJson, safeId } from "./project-store.mjs";
 import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
+import { gateEntries, inverseScriptMap } from "./edit-gate.mjs";
+import { entryMainText, findMissingMainText, layoutMainLines } from "./completeness.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
 import {
   buildAnnotationReviewPrompt,
@@ -59,7 +61,7 @@ export function warningOnlyGenerationPolicy(env = process.env) {
 export const RETRYABLE_DIAGNOSTIC_CODES = Object.freeze([
   "regulated_verse_line_width", "regulated_verse_line_count", "missing_line_punctuation",
   "title_matches_first_line", "duplicate_line", "continuation_overlap", "context_leak", "invalid_candidate",
-  "note_text_in_lines"
+  "note_text_in_lines", "main_text_missing"
 ]);
 
 export function retryableDiagnostics(warnings) {
@@ -78,7 +80,8 @@ export function buildRetryMessages(baseMessages, previousContent, diagnostics) {
 export function pickBetterAttempt(current, candidate) {
   if (!current) return candidate;
   if (!candidate) return current;
-  const score = attempt => retryableDiagnostics(attempt.validation?.warnings).length;
+  const score = attempt => retryableDiagnostics(attempt.validation?.warnings)
+    .reduce((sum, item) => sum + (item.code === "main_text_missing" ? (item.missing?.length || 1) : 1), 0);
   return score(candidate) < score(current) ? candidate : current;
 }
 
@@ -771,7 +774,12 @@ export function normalizeLayoutMode(value, env = process.env) {
 }
 
 export function isLineLevelResult(result) {
-  return /pp-?ocr/iu.test(`${result?.provider || ""} ${result?.model || ""}`);
+  // ProjectStore.view() returns the project with the result's pages; the OCR
+  // engine is named in the result descriptor and the result workflow.
+  const descriptor = Array.isArray(result?.results)
+    ? result.results.find(item => item?.id === result.active_result_id) : null;
+  return /pp-?ocr/iu.test([result?.provider, result?.model, descriptor?.provider, descriptor?.model,
+    result?.workflow?.ocr_provider].filter(Boolean).join(" "));
 }
 
 // Evidence for the model in lines mode: reading-ordered text with the role the
@@ -1023,13 +1031,14 @@ export function buildClassicRetryPrompt(diagnostics) {
       width: Number.isInteger(line?.width) ? line.width : null
     })) : [],
     lines: Array.isArray(item?.lines) ? item.lines.filter(Number.isInteger) : [],
-    source_pages: Array.isArray(item?.source_pages) ? item.source_pages.filter(Number.isInteger) : []
+    source_pages: Array.isArray(item?.source_pages) ? item.source_pages.filter(Number.isInteger) : [],
+    ...(Array.isArray(item?.missing) ? { missing: item.missing.map(entry => asText(entry?.text)).filter(Boolean) } : {})
   }));
   return [
     "上一候选存在程序可以确定的问题。请按原规则重新生成同一目标批次的完整 JSON，不得输出解释。",
     "只根据双 OCR 和版面证据修正，不得为满足句数或字数而补造、复制、挪用正文。",
     "若完整作品实际只有四句，应按绝句判断；只有八句且每句字数相符时才能判为律诗。超过固定句数时即使 boundary_state=open 也不得沿用绝句或律诗体裁。证据不足时 form 留空并在 issues 记录，不要用错误体裁强行闭合。",
-    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。note_text_in_lines 表示 lines 中列出的诗句文字只出现在版面判定的夹注（role=note）中：把它移回对应的 notes，lines 只保留 role=main 的大字正文。",
+    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。note_text_in_lines 表示 lines 中列出的诗句文字只出现在版面判定的夹注（role=note）中：把它移回对应的 notes，lines 只保留 role=main 的大字正文。main_text_missing 表示版面判定的大字正文列（missing 中列出 OCR 读法）没有出现在结果里：回查对应页证据，把遗漏的诗句、题名或散文按原位置补进相应条目；若确认是印章、页码、刊记等不属于正文的文字，可以不补，并在 issues 中说明。",
     `机器诊断：${JSON.stringify(safeDiagnostics)}`
   ].join("\n");
 }
@@ -1231,7 +1240,18 @@ export function siliconFlowGenerationConfig(env = process.env) {
   const thinkingBudget = enableThinking ? envPositiveInt(env.SILICONFLOW_THINKING_BUDGET) || 8192 : null;
   const requested = envPositiveInt(env.SILICONFLOW_MAX_TOKENS) || (enableThinking ? 16384 : 8192);
   const maxTokens = enableThinking ? Math.max(requested, thinkingBudget + MIN_ANSWER_TOKENS) : Math.max(1024, requested);
-  return { enable_thinking: enableThinking, thinking_budget: thinkingBudget, max_tokens: maxTokens };
+  const timeoutMs = envPositiveInt(env.SILICONFLOW_TIMEOUT_MS) || DEFAULT_REQUEST_TIMEOUT_MS;
+  return { enable_thinking: enableThinking, thinking_budget: thinkingBudget, max_tokens: maxTokens, timeout_ms: timeoutMs };
+}
+
+// With thinking on, a 5-page chunk often spends the whole thinking budget and
+// takes 3-5 minutes; 180 s cut such chunks off. A request that still times out
+// is tried once more, then the chunk is split into smaller ones by the caller.
+const DEFAULT_REQUEST_TIMEOUT_MS = 480_000;
+const TIMEOUT_ATTEMPTS = 2;
+
+function isTimeout(error) {
+  return error?.name === "TimeoutError" || error?.name === "AbortError" || /timeout|timed out/iu.test(String(error?.message || ""));
 }
 
 export function buildSiliconFlowRequestVariants({ model, messages, max_tokens: maxTokens, enable_thinking: enableThinking = false, thinking_budget: thinkingBudget = null }) {
@@ -1255,7 +1275,7 @@ async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens,
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
           body: JSON.stringify(variants[variantIndex]),
-          signal: AbortSignal.timeout(180_000)
+          signal: AbortSignal.timeout(generation.timeout_ms || DEFAULT_REQUEST_TIMEOUT_MS)
         });
         const body = await response.json().catch(() => ({}));
         if (response.ok) {
@@ -1274,6 +1294,10 @@ async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens,
         if (error.status === 400 && variantIndex === 0) break;
         if (error.status && ![429, 503, 504].includes(error.status)) throw error;
         if (attempt === 3) throw error;
+        if (isTimeout(error) && attempt + 1 >= TIMEOUT_ATTEMPTS) {
+          throw Object.assign(new Error(`硅基流动请求超时（${Math.round((generation.timeout_ms || DEFAULT_REQUEST_TIMEOUT_MS) / 1000)} 秒，已重试）`),
+            { code: "request_timeout", cause: error });
+        }
         await delay(1_000 * 2 ** attempt);
       }
     }
@@ -1918,6 +1942,44 @@ export class EbookStore {
         const layout = layoutMaps[index]?.get(pageNumber);
         return layout ? layoutPageEvidence(layout, page, resultId) : pageEvidence(page, resultId);
       };
+      // Edit gate inputs: line-level OCR main text, the other OCR, and (when the
+      // project has one) the reference edition with a learned script map.
+      const gateMode = ["off", "report", "revert"].includes(process.env.OLDBOOK_EDIT_GATE) ? process.env.OLDBOOK_EDIT_GATE : "report";
+      const readOptionalJson = file => fs.readFile(path.join(this.projectsRoot, id, file), "utf8").then(JSON.parse).catch(() => null);
+      const gateReference = gateMode === "off" ? null : await readOptionalJson("references/yiyuji-txt.json");
+      const gateScriptMap = gateMode === "off" ? {} : (await readOptionalJson("references/script-map.json")) || {};
+      const gateInverse = inverseScriptMap(gateScriptMap);
+      const toSimplified = text => [...String(text || "")].map(char => gateInverse[char] || char).join("");
+      const primaryIndex = Math.max(0, loaded.findIndex(result => isLineLevelResult(result)));
+      const pageText = (index, pageNumber, mainOnly) => {
+        const layout = layoutMaps[index]?.get(pageNumber);
+        if (layout && mainOnly) {
+          return layout.reading_order.map(lineId => layout.lines.find(line => line.line_id === lineId))
+            .filter(line => line && (line.zone === "MainZone" || line.zone === "UnclassifiedZone")).map(line => line.text).join("");
+        }
+        return (resultMaps[index].get(pageNumber)?.regions || []).map(region => region.edited_text ?? region.raw_text ?? "").join("");
+      };
+      const gateChunk = entries => gateMode === "off" ? [] : gateEntries(entries, {
+        primaryFor: page => pageText(primaryIndex, page, true),
+        secondaryFor: page => loaded.length > 1 ? pageText(primaryIndex === 0 ? 1 : 0, page, false) : "",
+        findReference: entry => {
+          if (!gateReference) return "";
+          const best = findReferenceVerses({ ...entry, title: toSimplified(entry.title),
+            lines: (entry.lines || []).map(toSimplified) }, gateReference, { limit: 1 })[0];
+          return best && best.score >= 0.5 ? best.text : "";
+        },
+        scriptMap: gateScriptMap, mode: gateMode
+      });
+      // Main-text completeness uses the line-level OCR layout in every layout mode.
+      const completenessLayouts = new Map(buildBookLayout(loaded[primaryIndex].pages)
+        .map(layout => [layout.page_number, layoutMainLines(layout)]));
+      const missingMainText = (parsed, pageStart, pageEnd) => findMissingMainText({
+        pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
+        mainLinesByPage: completenessLayouts,
+        outputText: [...(Array.isArray(parsed?.entries) ? parsed.entries : []),
+          ...document.entries.filter(entry => entry.source_pages?.some(page => page >= pageStart - 1 && page <= pageEnd))]
+          .map(entryMainText).join("|")
+      });
       const processChunk = async (pageStart, pageEnd, adaptiveDepth = 0) => {
         const contextStart = Math.max(1, pageStart - DEFAULT_CONTEXT_OVERLAP);
         const contextEnd = Math.min(pageCount, pageEnd + DEFAULT_CONTEXT_OVERLAP);
@@ -1998,13 +2060,28 @@ export class EbookStore {
           let best = null;
           let messages = baseMessages;
           for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-            const response = await siliconFlowRequest({
-              apiKey: process.env.SILICONFLOW_API_KEY,
-              baseUrl: config.base_url,
-              model,
-              maxTokens: siliconFlowGenerationConfig().max_tokens,
-              messages
-            });
+            let response;
+            try {
+              response = await siliconFlowRequest({
+                apiKey: process.env.SILICONFLOW_API_KEY,
+                baseUrl: config.base_url,
+                model,
+                maxTokens: siliconFlowGenerationConfig().max_tokens,
+                messages
+              });
+            } catch (error) {
+              // A timed-out chunk is retried as smaller chunks instead of failing the whole run.
+              if (error.code !== "request_timeout" || pipeline === CLASSIC_POETRY_PIPELINE) throw error;
+              lastError = Object.assign(error, { diagnostics: [{ code: "request_timeout", message: error.message,
+                source_pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index) }] });
+              if (runRecord) {
+                await this.history.recordRunStep(id, runRecord.id, {
+                  kind: "structure-chunk-error", start_page: pageStart, end_page: pageEnd, attempt,
+                  error: { code: "request_timeout", message: error.message }
+                });
+              }
+              break;
+            }
             let parsed;
             let validation;
             try {
@@ -2039,6 +2116,10 @@ export class EbookStore {
                 const layoutWarnings = checkLinesAgainstLayout(parsed, bundles);
                 if (layoutWarnings.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...layoutWarnings] };
               }
+              if (!classic) {
+                const missing = missingMainText(parsed, pageStart, pageEnd);
+                if (missing.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...missing] };
+              }
             } catch (error) {
               if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
               validation = { ok: true, mode: "warnings", bypassed: true, warnings: error.diagnostics,
@@ -2056,10 +2137,12 @@ export class EbookStore {
             if (!retryable.length || attempt >= maxAttempts) break;
             messages = buildRetryMessages(baseMessages, response.content, retryable);
           }
-          accepted = best.parsed;
-          acceptedResponse = best.response;
-          acceptedValidation = { ...best.validation, selected_attempt: best.attempt };
-          if (layoutMode === "lines") {
+          if (best) {
+            accepted = best.parsed;
+            acceptedResponse = best.response;
+            acceptedValidation = { ...best.validation, selected_attempt: best.attempt };
+          }
+          if (accepted && layoutMode === "lines") {
             const vetoed = vetoNoteTextInLines(accepted, checkLinesAgainstLayout(accepted, bundles));
             if (vetoed.warnings.length) {
               accepted = vetoed.payload;
@@ -2094,7 +2177,8 @@ export class EbookStore {
           if (cursor <= pageEnd) await processChunk(cursor, pageEnd, adaptiveDepth + 1);
           return;
         }
-        const chunkWarnings = [...(acceptedValidation?.warnings || [])];
+        const chunkWarnings = [...(acceptedValidation?.warnings || []),
+          ...(pipeline === CLASSIC_POETRY_PIPELINE ? [] : gateChunk(accepted?.entries))];
         mergeGenerated(document, accepted, pageStart, pageEnd,
           { allowedContinuationIds: openEntryIds, warningDiagnostics: chunkWarnings });
         acceptedValidation = { ...acceptedValidation, ok: true, mode: "warnings", warnings: chunkWarnings };
