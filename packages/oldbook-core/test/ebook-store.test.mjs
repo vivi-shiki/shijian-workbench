@@ -172,8 +172,8 @@ test("manual range revision updates every target page but leaves outside entries
   assert.ok(result.document.issues.some(issue => issue.description === "范围问题" && issue.source_pages[0] === 11));
 });
 
-test("all model generation uses one warning-only attempt", () => {
-  assert.deepEqual(warningOnlyGenerationPolicy(), { validation_mode: "warnings", max_attempts: 1 });
+test("model generation stays warning-only and allows one diagnostic retry by default", () => {
+  assert.deepEqual(warningOnlyGenerationPolicy({}), { validation_mode: "warnings", max_attempts: 2 });
 });
 
 test("invalid continuation is retained as a new entry and warning instead of rejected", () => {
