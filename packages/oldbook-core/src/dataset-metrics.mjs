@@ -72,26 +72,24 @@ function lcsLength(a, b) {
   return previous[right.length];
 }
 
-function lineNotes(document) {
+function lineNotes(document, key = "position") {
   return (document?.entries || []).flatMap(entry => (entry.notes || [])
-    .filter(note => note.position?.field === "lines")
-    .map(note => ({ text: han(note.text), line: han(entry.lines?.[note.position.line - 1]), offset: note.position.offset })));
+    .filter(note => note[key]?.field === "lines")
+    .map(note => ({ text: han(note.text), line: han(entry.lines?.[note[key].line - 1]), offset: note[key].offset })));
 }
 
-export function evaluateCandidate(candidate, gold) {
-  const cand = streams(candidate);
-  const ref = streams(gold);
-  const goldMain = ngrams(ref.main);
-  const goldNotes = ngrams(ref.notes);
-  const goldLineNotes = lineNotes(gold);
-  const candidateLineNotes = lineNotes(candidate);
+// Agreement of note positions for one position kind: "position" is the
+// semantic place (after the glossed word), "layout_position" the page place.
+function notePositionAgreement(candidate, gold, key) {
+  const goldNotes = lineNotes(gold, key);
+  const candidateNotes = lineNotes(candidate, key);
   let matched = 0;
   let sameLine = 0;
   let samePosition = 0;
-  for (const note of goldLineNotes) {
+  for (const note of goldNotes) {
     let best = null;
     let bestScore = 0;
-    for (const other of candidateLineNotes) {
+    for (const other of candidateNotes) {
       const score = lcsLength(note.text, other.text) / Math.max(1, note.text.length, other.text.length);
       if (score > bestScore) { bestScore = score; best = other; }
     }
@@ -99,8 +97,16 @@ export function evaluateCandidate(candidate, gold) {
     matched += 1;
     if (best.line === note.line) { sameLine += 1; if (best.offset === note.offset) samePosition += 1; }
   }
-  const total = goldLineNotes.length;
-  const ratio = value => (total ? Math.round(value / total * 10000) / 10000 : 1);
+  const total = goldNotes.length;
+  const ratio = value => (total ? Math.round(value / total * 10000) / 10000 : null);
+  return { gold: total, matched, exact_line: ratio(sameLine), exact_position: ratio(samePosition) };
+}
+
+export function evaluateCandidate(candidate, gold) {
+  const cand = streams(candidate);
+  const ref = streams(gold);
+  const goldMain = ngrams(ref.main);
+  const goldNotes = ngrams(ref.notes);
   return {
     strict_cer: {
       main: characterErrorRate(cand.main, ref.main),
@@ -112,7 +118,8 @@ export function evaluateCandidate(candidate, gold) {
       main_chars_in_notes: misplacedChars(cand.notes, goldMain, goldNotes),
       reference_chars: Array.from(ref.main + ref.notes).length
     },
-    note_lines: { gold: total, matched, exact_line: ratio(sameLine), exact_position: ratio(samePosition) },
+    note_lines: notePositionAgreement(candidate, gold, "position"),
+    layout_note_lines: notePositionAgreement(candidate, gold, "layout_position"),
     entries: { gold: gold?.entries?.length || 0, candidate: candidate?.entries?.length || 0 }
   };
 }

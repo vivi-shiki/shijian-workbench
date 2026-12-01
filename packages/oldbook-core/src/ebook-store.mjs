@@ -184,7 +184,9 @@ function normalizeGeneratedNotes(value, entry) {
     if (!note || typeof note !== "object" || !asText(note.text)) return [];
     const requested = normalizeNotePosition(note.position);
     const position = requested && positionFitsEntry(requested, entry) ? requested : locateMarker(entry, note.marker);
-    return position ? [{ position, text: asText(note.text) }] : [];
+    const layout = normalizeNotePosition(note.layout_position);
+    const layoutPosition = layout && positionFitsEntry(layout, entry) ? { layout_position: layout } : {};
+    return position ? [{ position, text: asText(note.text), ...layoutPosition }] : [];
   });
 }
 
@@ -361,15 +363,19 @@ export function mergeGenerated(document, payload, pageStart, pageEnd, options = 
     if (target) {
       targetId = target.id;
       const lineOffset = target.lines.length;
-      const continuationNotes = normalized.notes.map(note => note.position.field === "lines"
-        ? { ...note, position: { ...note.position, line: note.position.line + lineOffset } }
-        : note);
+      const shiftLine = position => position?.field === "lines" ? { ...position, line: position.line + lineOffset } : position;
+      const continuationNotes = normalized.notes.map(note => ({
+        ...note, position: shiftLine(note.position),
+        ...(note.layout_position ? { layout_position: shiftLine(note.layout_position) } : {})
+      }));
       const combinedEntry = { ...normalized, lines: [...target.lines, ...normalized.lines] };
       const absoluteContinuationNotes = (Array.isArray(raw.notes) ? raw.notes : []).flatMap(note => {
         const position = normalizeNotePosition(note?.position);
         if (!position || position.field !== "lines" || position.line <= normalized.lines.length ||
             !positionFitsEntry(position, combinedEntry) || !asText(note?.text)) return [];
-        return [{ position, text: asText(note.text) }];
+        const layout = normalizeNotePosition(note?.layout_position);
+        return [{ position, text: asText(note.text),
+          ...(layout && positionFitsEntry(layout, combinedEntry) ? { layout_position: layout } : {}) }];
       });
       target.lines = [...target.lines, ...normalized.lines];
       target.prose = [target.prose, normalized.prose].filter(Boolean).join("\n");
@@ -613,6 +619,78 @@ function pageEvidence(page, resultId) {
   };
 }
 
+function hanChars(value) {
+  return Array.from(String(value ?? "")).filter(char => /\p{Script=Han}/u.test(char));
+}
+
+function hanOverlap(a, b) {
+  const left = hanChars(a);
+  const right = hanChars(b);
+  if (!left.length || !right.length) return 0;
+  let previous = new Array(right.length + 1).fill(0);
+  for (const char of left) {
+    const current = [0];
+    for (let j = 1; j <= right.length; j += 1) current[j] = char === right[j - 1] ? previous[j - 1] + 1 : Math.max(previous[j], current[j - 1]);
+    previous = current;
+  }
+  return previous[right.length] / Math.max(left.length, right.length);
+}
+
+// Records where each note physically sits on the page (layout_position),
+// next to the model's semantic position. The page position comes from the
+// layout layer: the main text the note follows plus the characters before it.
+export function attachLayoutPositions(payload, pageBundles) {
+  const output = structuredClone(payload || {});
+  const mains = new Map();
+  const notes = [];
+  for (const bundle of pageBundles || []) {
+    for (const result of bundle.results || []) {
+      for (const region of result.regions || []) {
+        if (region.role === "main") mains.set(region.evidence_id, region.text);
+        if (region.role === "note" && region.after) notes.push({ ...region, page_number: bundle.page_number });
+      }
+    }
+  }
+  for (const entry of Array.isArray(output.entries) ? output.entries : []) {
+    const lines = Array.isArray(entry?.lines) ? entry.lines : [];
+    if (!lines.length || !Array.isArray(entry.notes)) continue;
+    const lineHan = lines.map(line => hanChars(line).join(""));
+    const joined = lineHan.join("");
+    const pages = new Set((entry.source_pages || []).map(Number));
+    for (const note of entry.notes) {
+      if (!note || typeof note !== "object") continue;
+      let best = null;
+      let bestScore = 0;
+      for (const candidate of notes) {
+        if (pages.size && !pages.has(candidate.page_number)) continue;
+        const score = hanOverlap(note.text, candidate.text);
+        if (score > bestScore) { bestScore = score; best = candidate; }
+      }
+      if (!best || bestScore < 0.6) continue;
+      const mainHan = hanChars(mains.get(best.after)).join("");
+      const start = mainHan ? joined.indexOf(mainHan) : -1;
+      if (start < 0) continue;
+      const before = hanChars(Array.from(String(mains.get(best.after))).slice(0, Number(best.offset) || 0).join("")).length;
+      const target = start + before;
+      let consumed = 0;
+      for (let index = 0; index < lines.length; index += 1) {
+        if (target > consumed + lineHan[index].length) { consumed += lineHan[index].length; continue; }
+        const wanted = target - consumed;
+        const chars = Array.from(lines[index]);
+        let seen = 0;
+        let offset = 0;
+        while (seen < wanted && offset < chars.length) {
+          if (/\p{Script=Han}/u.test(chars[offset])) seen += 1;
+          offset += 1;
+        }
+        note.layout_position = { field: "lines", line: index + 1, offset };
+        break;
+      }
+    }
+  }
+  return output;
+}
+
 export const LAYOUT_MODES = Object.freeze(["legacy", "lines"]);
 
 export function normalizeLayoutMode(value, env = process.env) {
@@ -693,7 +771,7 @@ export function checkLinesAgainstLayout(payload, pageBundles) {
   return warnings;
 }
 
-const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向它所注的那段正文的 evidence_id，offset 是夹注在那段正文中的物理位置（前面有几个大字）。注码所在诗句以 after 为准；同一句内具体挂在哪个词语之后，由你依注文内容判断。";
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。纸面位置由程序另记为 layout_position，你不必输出。notes[].position 只记录语义位置：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），把 position 挂在该词语之后；找不到被注词语时才沿用纸面位置。";
 
 function baseRuleTexts() {
   return [
@@ -1830,6 +1908,7 @@ export class EbookStore {
               if (best) break;
               throw error;
             }
+            if (layoutMode === "lines") parsed = attachLayoutPositions(parsed, bundles);
             try {
               if (classic) {
                 trimClassicContextOutput(parsed, bundles, pageStart, pageEnd, document);

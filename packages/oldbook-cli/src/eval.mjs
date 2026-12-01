@@ -34,11 +34,11 @@ const report = {
 
 if (values.csv) {
   const columns = ["timestamp", "label", "dataset", "size_accuracy", "note_same_line_rate", "agree_precision",
-    "strict_cer_all", "strict_cer_main", "strict_cer_notes", "note_chars_in_main", "main_chars_in_notes", "note_exact_line"];
+    "strict_cer_all", "strict_cer_main", "strict_cer_notes", "note_chars_in_main", "main_chars_in_notes", "note_exact_line", "layout_note_exact_line"];
   const row = [report.generated_at, report.label ?? "", report.dataset, layout.size.accuracy, layout.notes.same_line_rate,
     layout.alignment?.agree_precision ?? "", candidate?.strict_cer.all ?? "", candidate?.strict_cer.main ?? "",
     candidate?.strict_cer.notes ?? "", candidate?.main_note_confusion.note_chars_in_main ?? "",
-    candidate?.main_note_confusion.main_chars_in_notes ?? "", candidate?.note_lines.exact_line ?? ""]
+    candidate?.main_note_confusion.main_chars_in_notes ?? "", candidate?.note_lines.exact_line ?? "", candidate?.layout_note_lines.exact_line ?? ""]
     .map(value => (/[",\n]/.test(String(value)) ? `"${String(value).replaceAll('"', '""')}"` : String(value ?? "")));
   const exists = fs.existsSync(values.csv);
   fs.appendFileSync(values.csv, `${exists ? "" : `${columns.join(",")}\n`}${row.join(",")}\n`);
