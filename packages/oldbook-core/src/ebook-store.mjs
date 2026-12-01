@@ -256,7 +256,8 @@ function normalizeGeneratedNotes(value, entry) {
     const requested = normalizeNotePosition(note.position);
     const layout = normalizeNotePosition(note.layout_position);
     const layoutFits = layout && positionFitsEntry(layout, entry);
-    const layoutPosition = layoutFits ? { layout_position: layout } : {};
+    const fallback = ["sentence_end", "poem_end"].includes(note.layout_fallback) ? { layout_fallback: note.layout_fallback } : {};
+    const layoutPosition = layoutFits ? { layout_position: layout, ...fallback } : {};
     const sentenceEnd = layoutFits && layout.field === "lines"
       ? { field: "lines", line: layout.line, offset: sentenceEndOffset(entry.lines[layout.line - 1]) }
       : null;
@@ -769,6 +770,7 @@ export function attachLayoutPositions(payload, pageBundles) {
     const lineHan = lines.map(line => hanChars(line).join(""));
     const joined = lineHan.join("");
     const pages = new Set((entry.source_pages || []).map(Number));
+    const weakLines = new Map();
     for (const note of entry.notes) {
       if (!note || typeof note !== "object") continue;
       let best = null;
@@ -778,16 +780,72 @@ export function attachLayoutPositions(payload, pageBundles) {
         const score = hanOverlap(note.text, candidate.text);
         if (score > bestScore) { bestScore = score; best = candidate; }
       }
-      if (!best || bestScore < 0.6) continue;
+      if (!best || bestScore < WEAK_NOTE_MATCH) continue;
       const located = locateInLines(lines, lineHan, joined, mains.get(best.after), best.offset);
+      if (located && bestScore < 0.6) { weakLines.set(note, located.line); continue; }
       if (located) note.layout_position = located;
       if (best.term && best.term_after) {
         const candidate = locateInLines(lines, lineHan, joined, mains.get(best.term_after), best.term_offset);
         if (candidate) note.candidate_position = candidate;
       }
     }
+    // Only with layout evidence: block-level OCR gives no page positions to fall back from.
+    if (notes.length) placeUnlocatedNotes(entry, lines, weakLines);
   }
   return output;
+}
+
+// A layout note this close to the model's note text still tells which sentence
+// the note follows, though not the exact place inside it.
+const WEAK_NOTE_MATCH = 0.3;
+
+// Notes the layout could not place (R5.6): the end of the sentence they follow
+// when a weak layout match, or the sentence quoted between the placed
+// neighbours, tells it; the end of the poem otherwise. Title and series notes
+// the model placed itself are left alone.
+function placeUnlocatedNotes(entry, lines, weakLines) {
+  const notes = entry.notes.filter(note => note && typeof note === "object");
+  const lineOf = note => note.layout_position?.field === "lines" ? note.layout_position.line : null;
+  notes.forEach((note, index) => {
+    if (note.layout_position) return;
+    const requested = normalizeNotePosition(note.position);
+    if (requested && requested.field !== "lines") return;
+    let line = weakLines.get(note) ?? null;
+    if (line == null) {
+      const before = notes.slice(0, index).map(lineOf).filter(Boolean).at(-1) ?? null;
+      const after = notes.slice(index + 1).map(lineOf).find(Boolean) ?? null;
+      if (before != null || after != null) {
+        const from = before ?? 1;
+        const to = after ?? lines.length;
+        line = from;
+        let bestShared = 0;
+        for (let candidate = from; candidate <= to; candidate += 1) {
+          const shared = sharedBigrams(note.text, lines[candidate - 1]);
+          if (shared > bestShared) { bestShared = shared; line = candidate; }
+        }
+      }
+    }
+    if (line != null && asText(lines[line - 1])) {
+      note.layout_position = { field: "lines", line, offset: sentenceEndOffset(lines[line - 1]) };
+      note.layout_fallback = "sentence_end";
+      return;
+    }
+    const end = poemEndPosition(entry);
+    if (end?.field === "lines") { note.layout_position = end; note.layout_fallback = "poem_end"; }
+  });
+}
+
+function sharedBigrams(text, line) {
+  const grams = value => {
+    const chars = hanChars(value);
+    const set = new Set();
+    for (let index = 0; index + 1 < chars.length; index += 1) set.add(chars[index] + chars[index + 1]);
+    return set;
+  };
+  const left = grams(text);
+  let count = 0;
+  for (const gram of grams(line)) if (left.has(gram)) count += 1;
+  return count;
 }
 
 export const LAYOUT_MODES = Object.freeze(["legacy", "lines"]);
