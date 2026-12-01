@@ -198,8 +198,10 @@ function normalizeGeneratedNotes(value, entry) {
     const sentenceEnd = layoutFits && layout.field === "lines"
       ? { field: "lines", line: layout.line, offset: sentenceEndOffset(entry.lines[layout.line - 1]) }
       : null;
+    const candidate = normalizeNotePosition(note.candidate_position);
+    const candidateFits = candidate && positionFitsEntry(candidate, entry) ? candidate : null;
     const position = requested && positionFitsEntry(requested, entry) ? requested
-      : asText(note.marker) ? locateMarker(entry, note.marker) : sentenceEnd || locateMarker(entry, note.marker);
+      : asText(note.marker) ? locateMarker(entry, note.marker) : candidateFits || sentenceEnd || locateMarker(entry, note.marker);
     return position ? [{ position, text: asText(note.text), ...layoutPosition }] : [];
   });
 }
@@ -650,6 +652,29 @@ function hanOverlap(a, b) {
   return previous[right.length] / Math.max(left.length, right.length);
 }
 
+// Maps "character offset inside a main-text evidence region" to a
+// {line, offset} position inside the entry's punctuated lines.
+function locateInLines(lines, lineHan, joined, mainText, offset) {
+  const mainHan = hanChars(mainText).join("");
+  const start = mainHan ? joined.indexOf(mainHan) : -1;
+  if (start < 0) return null;
+  const target = start + hanChars(Array.from(String(mainText)).slice(0, Number(offset) || 0).join("")).length;
+  let consumed = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (target > consumed + lineHan[index].length) { consumed += lineHan[index].length; continue; }
+    const wanted = target - consumed;
+    const chars = Array.from(lines[index]);
+    let seen = 0;
+    let position = 0;
+    while (seen < wanted && position < chars.length) {
+      if (/\p{Script=Han}/u.test(chars[position])) seen += 1;
+      position += 1;
+    }
+    return { field: "lines", line: index + 1, offset: position };
+  }
+  return null;
+}
+
 // Records where each note physically sits on the page (layout_position),
 // next to the model's semantic position. The page position comes from the
 // layout layer: the main text the note follows plus the characters before it.
@@ -681,24 +706,11 @@ export function attachLayoutPositions(payload, pageBundles) {
         if (score > bestScore) { bestScore = score; best = candidate; }
       }
       if (!best || bestScore < 0.6) continue;
-      const mainHan = hanChars(mains.get(best.after)).join("");
-      const start = mainHan ? joined.indexOf(mainHan) : -1;
-      if (start < 0) continue;
-      const before = hanChars(Array.from(String(mains.get(best.after))).slice(0, Number(best.offset) || 0).join("")).length;
-      const target = start + before;
-      let consumed = 0;
-      for (let index = 0; index < lines.length; index += 1) {
-        if (target > consumed + lineHan[index].length) { consumed += lineHan[index].length; continue; }
-        const wanted = target - consumed;
-        const chars = Array.from(lines[index]);
-        let seen = 0;
-        let offset = 0;
-        while (seen < wanted && offset < chars.length) {
-          if (/\p{Script=Han}/u.test(chars[offset])) seen += 1;
-          offset += 1;
-        }
-        note.layout_position = { field: "lines", line: index + 1, offset };
-        break;
+      const located = locateInLines(lines, lineHan, joined, mains.get(best.after), best.offset);
+      if (located) note.layout_position = located;
+      if (best.term && best.term_after) {
+        const candidate = locateInLines(lines, lineHan, joined, mains.get(best.term_after), best.term_offset);
+        if (candidate) note.candidate_position = candidate;
       }
     }
   }
@@ -734,8 +746,10 @@ export function layoutPageEvidence(layout, page, resultId) {
     const note = noteByFirstLine.get(lineId);
     if (note) {
       const anchor = note.anchor_line_id ? lineById.get(note.anchor_line_id) : null;
+      const termLine = note.candidate_term ? lineById.get(note.candidate_term.line_id) : null;
       regions.push({ evidence_id: evidenceId(line), role: "note", text: note.text,
         after: anchor ? evidenceId(anchor) : null, offset: note.anchor_offset,
+        ...(termLine ? { term: note.candidate_term.term, term_after: evidenceId(termLine), term_offset: note.candidate_term.offset } : {}),
         ...(note.continues_from_previous_page ? { continues_from_previous_page: true } : {}) });
       continue;
     }
@@ -785,7 +799,7 @@ export function checkLinesAgainstLayout(payload, pageBundles) {
   return warnings;
 }
 
-const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。纸面位置由程序另记为 layout_position，你不必输出。notes[].position 只记录语义位置：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），把 position 挂在该词语之后；找不到具体被注词语时，挂在纸面所跟那一句的句末（句末标点之前）。";
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。纸面位置由程序另记为 layout_position，你不必输出。notes[].position 只记录语义位置：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），把 position 挂在该词语之后。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段，term_after 为它所在正文段，term_offset 为该词结束处）：确认无误就挂在该词之后，不对就依注文内容改挂；一条注涉及多个词语时挂在注文最先提到的那个。找不到具体被注词语时，挂在纸面所跟那一句的句末（句末标点之前）。";
 
 function baseRuleTexts() {
   return [

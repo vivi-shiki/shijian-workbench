@@ -205,7 +205,50 @@ function groupNotes(sequence, pageNumber) {
       open = null;
     }
   }
-  return notes.map(({ parts, cols, ...note }) => ({ ...note, text: parts.join(""), cross_column: cols.length > 1 }));
+  return attachCandidateTerms(
+    notes.map(({ parts, cols, ...note }) => ({ ...note, text: parts.join(""), cross_column: cols.length > 1 })),
+    sequence);
+}
+
+const MIN_TERM_LENGTH = 2;
+
+// Proposes the word each note glosses: a stretch of at least two characters
+// the note shares with nearby main text (between the previous and the next
+// note, before or after it). When a note names several words, the one it
+// names first wins. The model confirms or corrects this hint.
+function attachCandidateTerms(notes, sequence) {
+  const stream = [];
+  const lineStart = new Map();
+  for (const { line } of sequence) {
+    if (line.zone !== "MainZone" && line.zone !== "UnclassifiedZone") continue;
+    lineStart.set(line.line_id, stream.length);
+    Array.from(line.text).forEach((char, offset) => stream.push({ char, line_id: line.line_id, offset }));
+  }
+  const pointOf = note => (note.anchor_line_id && lineStart.has(note.anchor_line_id)
+    ? lineStart.get(note.anchor_line_id) + (note.anchor_offset || 0) : 0);
+  const points = notes.map(pointOf);
+  return notes.map((note, index) => {
+    const from = index > 0 ? points[index - 1] : 0;
+    const to = index + 1 < notes.length ? points[index + 1] : stream.length;
+    const window = stream.slice(from, to);
+    const text = Array.from(note.text);
+    for (let start = 0; start + MIN_TERM_LENGTH <= text.length; start += 1) {
+      let best = null;
+      for (let at = 0; at < window.length; at += 1) {
+        let length = 0;
+        while (start + length < text.length && at + length < window.length &&
+          window[at + length].char === text[start + length] && window[at + length].line_id === window[at].line_id) length += 1;
+        if (length < MIN_TERM_LENGTH) continue;
+        const distance = Math.abs(from + at - points[index]);
+        if (!best || length > best.length || (length === best.length && distance < best.distance)) best = { at, length, distance };
+      }
+      if (best) {
+        const last = window[best.at + best.length - 1];
+        return { ...note, candidate_term: { line_id: last.line_id, term: text.slice(start, start + best.length).join(""), offset: last.offset + 1 } };
+      }
+    }
+    return { ...note, candidate_term: null };
+  });
 }
 
 function pad(number) {
