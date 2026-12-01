@@ -53,3 +53,18 @@ test("R2.2 a merged block much wider than a main line is mixed", () => {
   assert.equal(sizeOf(buildPageLayout(page), "r-block"), "mixed");
   assert.equal(sizeOf(buildPageLayout(page), "r-A"), "large");
 });
+
+test("R2.2 digits, Latin fragments and horizontal library stamps never enter the size split", () => {
+  const page = proseOnly(13);
+  page.regions[0].bbox[2] = 100;
+  page.regions.push(
+    { id: "digits", bbox: [563, 1979, 192, 44], edited_text: "003890", confidence: 1 },
+    { id: "latin", bbox: [575, 829, 186, 363], edited_text: "ODK", confidence: 0.63 },
+    { id: "stamp", bbox: [536, 1873, 229, 43], edited_text: "圖書館藏", confidence: 1 }
+  );
+  const layout = buildPageLayout(page);
+  for (const id of ["digits", "latin", "stamp"]) {
+    assert.equal(layout.lines.find(line => line.source_region_id === id).zone, "NoiseZone", id);
+  }
+  assert.equal(layout.size_uncertain, true, "real main lines alone do not form two groups");
+});
