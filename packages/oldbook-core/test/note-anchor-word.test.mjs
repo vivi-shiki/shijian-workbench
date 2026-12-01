@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+
+// Glossed-word placement is an opt-in extra since 2026-12-02.
+process.env.OLDBOOK_GLOSSED_NOTES = "1";
 import { attachLayoutPositions, ebookPromptRules, emptyEbook, mergeGenerated } from "../src/ebook-store.mjs";
 
 // R4.3: in lines mode the model names the glossed word (notes[].anchor) and
@@ -52,8 +55,8 @@ test("anchor word: without a page position the model's offset is still used (leg
   assert.deepEqual(document.entries[0].notes[0].position, { field: "lines", line: 2, offset: 1 });
 });
 
-test("anchor word: the lines-mode rule asks for the glossed word as text, not for an offset", () => {
-  const rules = ebookPromptRules("[21]", { layout_mode: "lines" }).join("\n");
+test("anchor word: with the glossed-word option the lines-mode rule asks for the glossed word as text, not for an offset", () => {
+  const rules = ebookPromptRules("[21]", { layout_mode: "lines", glossed_notes: true }).join("\n");
   assert.match(rules, /anchor/);
   assert.match(rules, /不必输出 position|无需输出 position|不要输出 position/);
 });

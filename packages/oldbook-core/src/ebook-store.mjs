@@ -221,6 +221,30 @@ function locateMarker(entry, marker) {
   return defaultNotePosition(entry);
 }
 
+// R5.5 (page-faithful default): the mark goes exactly where the book prints
+// the note, even inside a sentence. If only the printed line is known, it goes
+// to that sentence's end; if nothing is known, to the end of the poem.
+function poemEndPosition(entry) {
+  const lines = entry.lines || [];
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (asText(lines[index])) return { field: "lines", line: index + 1, offset: sentenceEndOffset(lines[index]) };
+  }
+  return defaultNotePosition(entry);
+}
+
+function pageFaithfulPosition(entry, note, layout, layoutFits, requested, marker) {
+  if (layoutFits) return layout;
+  if (layout?.field === "lines" && asText(entry.lines?.[layout.line - 1])) {
+    return { field: "lines", line: layout.line, offset: sentenceEndOffset(entry.lines[layout.line - 1]) };
+  }
+  if (requested && positionFitsEntry(requested, entry)) return requested;
+  if (marker && marker !== "題注") {
+    const found = locateMarker(entry, marker);
+    if (found && !(found.field === "lines" && found.line === 1 && found.offset === 0)) return found;
+  }
+  return poemEndPosition(entry);
+}
+
 function normalizeGeneratedNotes(value, entry) {
   return (Array.isArray(value) ? value : []).flatMap((note) => {
     if (typeof note === "string" && note.trim()) {
@@ -242,10 +266,12 @@ function normalizeGeneratedNotes(value, entry) {
     // word the model names, else its own candidate, else the sentence end. The
     // model's offsets are not used there, because models miscount characters.
     const marker = asText(note.marker) || asText(note.anchor);
-    const position = layoutFits && layout.field === "lines"
-      ? locateAnchorWord(entry, note.anchor, layout) || programPosition
-      : requested && positionFitsEntry(requested, entry) ? requested
-        : marker ? locateMarker(entry, marker) : programPosition || locateMarker(entry, marker);
+    const position = !glossedNotesEnabled()
+      ? pageFaithfulPosition(entry, note, layout, layoutFits, requested, marker)
+      : layoutFits && layout.field === "lines"
+        ? locateAnchorWord(entry, note.anchor, layout) || programPosition
+        : requested && positionFitsEntry(requested, entry) ? requested
+          : marker ? locateMarker(entry, marker) : programPosition || locateMarker(entry, marker);
     return position ? [{ position, text: asText(note.text), ...layoutPosition,
       ...(programPosition ? { program_position: programPosition } : {}) }] : [];
   });
@@ -897,15 +923,19 @@ export function vetoNoteTextInLines(payload, warnings) {
   return { payload: output, warnings: removed };
 }
 
-const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
+const LAYOUT_LINES_GLOSSED_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
 
-function baseRuleTexts() {
+const PAGE_NOTE_PLACEMENT = "注码的位置忠于原书：原书怎么插就怎么插，夹注印在句中就插在句中对应的字后，印在句末就挂句末，offset 取夹注在原书上紧跟的那个大字之后；认不出插在哪个字后时挂在所在那一句的句末（句末标点之前）；连所在句子也认不出时挂在诗末（最后一句句末）。同一处的多条注按原书先后排列，不得合并。";
+const GLOSSED_NOTE_PLACEMENT = "必须先从注文内容和原版位置找出被注的具体词语，再把 offset 设在该词语之后；找不到具体被注词语时才挂在该句句末（句末标点之前），不得为省事统一挂在诗句末尾，也不得把同句中所注词语不同的两条注文合并。";
+
+function baseRuleTexts(options = {}) {
+  const NOTE_PLACEMENT_RULE = options.glossed_notes ? GLOSSED_NOTE_PLACEMENT : PAGE_NOTE_PLACEMENT;
   return [
     "1. 不翻译、不改写、不补写原书没有的句子；保留繁体字、异体字、人名和原注。",
     "2. 删除扫描机构、数位化、典藏等后加水印，不把版心、页码、书口和刻印信息混入正文。",
     "3. 恢复竖排从右到左、每栏从上到下的阅读顺序。大字正文旁的双行小字通常是逐句注文，不得混入诗句。",
     "4. 卷名、年次（如乙卯年、丙辰年）和其他目录标题不能遗漏。所有目录标题都使用 kind=heading，并用数字 heading_level=1..6 表示抽象层级（1 最高）；通常卷名为 1、卷内年次为 2，但应按原书实际目录关系判断，不把年份写进某首诗的 title/subtitle。作品组题使用 series，不属于目录层级。扉页题字、卷端撰注者、出版题记等使用 book_text。作者传使用 biography 和 prose。",
-    "5. 诗歌放入 lines，lines 的每个数组元素必须是一个完整诗句并带现代标点，不得把两句、四句或整首粘成一个元素。绝句、律诗的奇数句末通常用逗号，偶数句末通常用句号；前台会把相邻两句合为一个排版段落，所以 JSON 中仍须一项一句。古体诗依句意断句，一般也以相邻两句为一个语意段。词、曲必须按词牌或曲牌句式断句，并用一个空字符串作为上下阕分隔。散文放入 prose；夹注放入 notes。小字中的引诗、典故和自注，即使恰好是五言或七言，也不得为凑足绝句或律诗句数而放入 lines；紧接“某人诗也”“自注”“详案”等说明的引文应保留在 notes。若去除注文后大字正文只有四句，就按四句保存，不得用注文补成八句。每条注必须用 position 记录圈号插入位置，不得用所注的几个字或整句作为 marker：诗句位置为 {field:'lines',line:从1开始的行号,offset:该行第几个Unicode字符后}，独立题下注为 {field:'title',offset:标题第几个Unicode字符后}，组题下注为 {field:'series',offset:组题第几个Unicode字符后}。必须先从注文内容和原版位置找出被注的具体词语，再把 offset 设在该词语之后；找不到具体被注词语时才挂在该句句末（句末标点之前），不得为省事统一挂在诗句末尾，也不得把同句中所注词语不同的两条注文合并。notes[].text 必须按完整句意添加现代中文标点，正确断开书名、人名、篇名、引诗和按语，不得只在末尾机械加句号，也不得改变任何原文字词。注文中的书名、篇名一律使用全角书名号《》，不得一部分加书名号、一部分保留裸写；书名下的篇章合写为《书名·篇名》，作者加作品名写为“作者《作品名》”，书名与篇名分别出现时分别加书名号。例：《诗·魏风·葛屦》：掺掺女手。《吴越春秋》：越王愁心苦志。庾信《愁赋》：攻许愁城终不破。《晋书·阮籍传》：车驾所穷，辄痛哭而返。《韩非子》有《孤愤》篇。《楚辞》有《卜居》篇。《宋史·王陶传》：微时苦贫。《魏志·管辂传》：倚树哀吟。《虞翻别传》：死以青蝇为吊客。只有作品名不明、仅作泛称的“陆游诗：……”或“李贺诗：……”不加书名号；单独的“书曰”“诗云”等引述语也不是书名。输出前逐条扫描 notes[].text，确认每个可识别的书名和篇名都已成对使用《》。书名号只属于现代标点，不得借此改动原文字词。序题附近出现的署名只有版面明确表明作者关系时才写入 author，不能从文末落款臆造标题作者。",
+    `5. 诗歌放入 lines，lines 的每个数组元素必须是一个完整诗句并带现代标点，不得把两句、四句或整首粘成一个元素。绝句、律诗的奇数句末通常用逗号，偶数句末通常用句号；前台会把相邻两句合为一个排版段落，所以 JSON 中仍须一项一句。古体诗依句意断句，一般也以相邻两句为一个语意段。词、曲必须按词牌或曲牌句式断句，并用一个空字符串作为上下阕分隔。散文放入 prose；夹注放入 notes。小字中的引诗、典故和自注，即使恰好是五言或七言，也不得为凑足绝句或律诗句数而放入 lines；紧接“某人诗也”“自注”“详案”等说明的引文应保留在 notes。若去除注文后大字正文只有四句，就按四句保存，不得用注文补成八句。每条注必须用 position 记录圈号插入位置，不得用所注的几个字或整句作为 marker：诗句位置为 {field:'lines',line:从1开始的行号,offset:该行第几个Unicode字符后}，独立题下注为 {field:'title',offset:标题第几个Unicode字符后}，组题下注为 {field:'series',offset:组题第几个Unicode字符后}。${NOTE_PLACEMENT_RULE}notes[].text 必须按完整句意添加现代中文标点，正确断开书名、人名、篇名、引诗和按语，不得只在末尾机械加句号，也不得改变任何原文字词。注文中的书名、篇名一律使用全角书名号《》，不得一部分加书名号、一部分保留裸写；书名下的篇章合写为《书名·篇名》，作者加作品名写为“作者《作品名》”，书名与篇名分别出现时分别加书名号。例：《诗·魏风·葛屦》：掺掺女手。《吴越春秋》：越王愁心苦志。庾信《愁赋》：攻许愁城终不破。《晋书·阮籍传》：车驾所穷，辄痛哭而返。《韩非子》有《孤愤》篇。《楚辞》有《卜居》篇。《宋史·王陶传》：微时苦贫。《魏志·管辂传》：倚树哀吟。《虞翻别传》：死以青蝇为吊客。只有作品名不明、仅作泛称的“陆游诗：……”或“李贺诗：……”不加书名号；单独的“书曰”“诗云”等引述语也不是书名。输出前逐条扫描 notes[].text，确认每个可识别的书名和篇名都已成对使用《》。书名号只属于现代标点，不得借此改动原文字词。序题附近出现的署名只有版面明确表明作者关系时才写入 author，不能从文末落款臆造标题作者。`,
     "6. 组诗必须拆成一首一个 poem 条目，并用相同 series.title、递增 series.index 和可确认的 series.total 关联。组诗总题只能写在 series.title；除非原书另有子题，各首 title 留空，禁止把总题或首句复制为每首题名。若版面上“感怀杂咏”一类总题只出现一次，后面连续多首诗都应写为 title=''、series.title='感怀杂咏'，不得让每首 poem 的 title 都重复“感怀杂咏”。只有版面确实再次印出同一题名时，才能新建同名 title。前台依据 series.index 显示“其一、其二”等中文序次，JSON 只记录数字。近体诗按每句字数、句数、偶数句押韵及版面题名共同判体：七绝为四个七言句，七律为八个七言句，五绝为四个五言句，五律为八个五言句。没有独立题名的连续作品不得用首句冒充题名，应结合上方总题建立 series。古体诗、乐府、词、曲、联句等须按原书题名、体式、分阕和版面边界处理，不得强行套用绝句或律诗句数。每首的 notes 必须紧随该首保存，不得汇总到组末。",
     "7. 序跋、传记等 prose 必须按文意添加现代中文标点，并按论旨转换、叙事阶段、评议、作序缘起和落款划分自然段，以两个换行符分段；不要按固定字数机械断句或分段。只能增加标点和空白，不得改变字词。无法确认的字或边界不要擅断，在 issues 中记录候选；不要使用 Markdown。",
     "8. 辨认题名必须结合字号、栏位、题名后的注文和下一题名位置，不得把正文首句当题名，也不得因换页把同一首诗拆开。较长题名按现代句意添加逗号、句号、冒号或引号；嵌在题名旁的小字注文仍进入 notes，不得混进 title。版面以连续方框、空格或明显缺刻表示缺字时，按每个缺字保留一个“□”，不得猜补。相邻题名之间若同时出现前作续文和后作正文，应按题名所在栏位及五七言句数分别归属；证据不足时保留原边界并写入 issues。",
@@ -929,10 +959,19 @@ function batchRuleTexts(allowedPages) {
   ];
 }
 
+// Default (Vivi, 2026-12-02): the modern layout keeps each note where it is
+// printed, so the program places every mark and the model does not judge it.
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注一律由程序按纸面位置挂注码（原书插在句中就插在句中，认不出挂句末，再认不出挂诗末），你不必输出 position，也不必判断注文所注的词语，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。";
+
+// Optional reading aid: attach notes after the glossed word instead.
+export function glossedNotesEnabled(env = process.env) {
+  return ["1", "true", "yes", "on"].includes(String(env?.OLDBOOK_GLOSSED_NOTES ?? "").toLowerCase());
+}
+
 export function ebookPromptRules(allowedPages, options = {}) {
   return numberRules([
-    ...baseRuleTexts(),
-    ...(options.layout_mode === "lines" ? [LAYOUT_LINES_RULE] : []),
+    ...baseRuleTexts(options),
+    ...(options.layout_mode === "lines" ? [options.glossed_notes ? LAYOUT_LINES_GLOSSED_RULE : LAYOUT_LINES_RULE] : []),
     ...batchRuleTexts(allowedPages)
   ]);
 }
@@ -1897,7 +1936,7 @@ export class EbookStore {
           chunk_size: chunkSize, context_overlap: DEFAULT_CONTEXT_OVERLAP,
           adaptive_single_page_fallback: pipeline !== CLASSIC_POETRY_PIPELINE, pipeline,
           validation_mode: validationMode, max_attempts: maxAttempts, layout_mode: layoutMode,
-          prompt_version: ebookPromptVersion({ layout_mode: layoutMode }), generation_config: siliconFlowGenerationConfig(),
+          prompt_version: ebookPromptVersion({ layout_mode: layoutMode, glossed_notes: glossedNotesEnabled() }), generation_config: siliconFlowGenerationConfig(),
           workflow_step_id: workflowStepId || null, manual_prompt: manualPrompt || null,
           base_candidate_run_id: baseCandidateRunId || null },
         input: { document: documentBeforeRun, learning_context: learningContext,
@@ -1922,7 +1961,7 @@ export class EbookStore {
         validation_mode: validationMode,
         max_attempts: maxAttempts,
         layout_mode: layoutMode,
-        prompt_version: ebookPromptVersion({ layout_mode: layoutMode }),
+        prompt_version: ebookPromptVersion({ layout_mode: layoutMode, glossed_notes: glossedNotesEnabled() }),
         completed_through: resumeAt - 1,
         chunks: resumeAt === start ? [] : (document.generation.chunks || []),
         open_entries: resumeAt === start ? [] : (document.generation.open_entries || []),
@@ -2054,7 +2093,7 @@ export class EbookStore {
             { role: "user", content: classic
               ? buildClassicPoetryPrompt(bundles, previousEntries, { manual_prompt: manualPrompt })
               : buildEbookPrompt(project.source?.book_title || project.title, bundles, previousEntries, learningContext,
-                { manual_prompt: manualPrompt, layout_mode: layoutMode, current_entries: inheritedEntries.filter(entry =>
+                { manual_prompt: manualPrompt, layout_mode: layoutMode, glossed_notes: glossedNotesEnabled(), current_entries: inheritedEntries.filter(entry =>
                   entry.source_pages.some(page => page >= pageStart && page <= pageEnd)) }) }
           ];
           let best = null;

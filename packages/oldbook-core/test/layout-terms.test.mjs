@@ -51,10 +51,13 @@ test("candidate term reaches the model with the note, as a hint", () => {
   assert.equal(note.term, "楓橋");
   assert.equal(note.term_after, "p21:pp-ocrv6:m1");
   assert.equal(note.term_offset, 11);
-  assert.match(ebookPromptRules("[21]", { layout_mode: "lines" }).join("\n"), /term[^。]*候选/);
+  assert.match(ebookPromptRules("[21]", { layout_mode: "lines", glossed_notes: true }).join("\n"), /term[^。]*候选/);
 });
 
-test("an invalid model position falls back to the candidate term before the sentence end", () => {
+test("glossed option: an invalid model position falls back to the candidate term before the sentence end", () => {
+  const previous = process.env.OLDBOOK_GLOSSED_NOTES;
+  process.env.OLDBOOK_GLOSSED_NOTES = "1";
+  try {
   const p = page();
   const bundles = [{ page_number: 21, context_only: false, results: [{ result_id: "pp-ocrv6",
     ...layoutPageEvidence(buildPageLayout(p), p, "pp-ocrv6") }] }];
@@ -67,6 +70,22 @@ test("an invalid model position falls back to the candidate term before the sent
   const [note] = document.entries[0].notes;
   assert.deepEqual(note.position, { field: "lines", line: 2, offset: 4 });
   assert.deepEqual(note.layout_position, { field: "lines", line: 2, offset: 7 });
+  } finally {
+    if (previous === undefined) delete process.env.OLDBOOK_GLOSSED_NOTES; else process.env.OLDBOOK_GLOSSED_NOTES = previous;
+  }
+});
+
+test("page-faithful default: an invalid model position gives way to the printed position", () => {
+  const p = page();
+  const bundles = [{ page_number: 21, context_only: false, results: [{ result_id: "pp-ocrv6",
+    ...layoutPageEvidence(buildPageLayout(p), p, "pp-ocrv6") }] }];
+  const payload = { entries: [{ action: "create", kind: "poem", form: "七絕", title: "",
+    lines: ["月鐘霜瓦凍鴉啼，", "夢裏楓橋却向西。"],
+    notes: [{ position: { field: "lines", line: 7, offset: 1 }, text: "《一統志》：楓橋在蘇州府西七里。" }],
+    source_pages: [21], evidence_refs: ["p21:pp-ocrv6:m1"] }] };
+  const document = emptyEbook({ id: "b", title: "B", results: [{ page_count: 30 }] });
+  mergeGenerated(document, attachLayoutPositions(payload, bundles), 21, 21);
+  assert.deepEqual(document.entries[0].notes[0].position, { field: "lines", line: 2, offset: 7 });
 });
 
 test("一作 exception: an explicit variant note anchors on its lemma, even a single character", () => {
@@ -81,5 +100,5 @@ test("一作 exception: an implicit variant note keeps its page position, which 
 });
 
 test("一作 exception is stated in the lines-mode rule", () => {
-  assert.match(ebookPromptRules("[21]", { layout_mode: "lines" }).join("\n"), /一作[^。]*单字|一作[^。]*一个字/);
+  assert.match(ebookPromptRules("[21]", { layout_mode: "lines", glossed_notes: true }).join("\n"), /一作[^。]*单字|一作[^。]*一个字/);
 });
