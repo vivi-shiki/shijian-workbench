@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { buildBookLayout } from "./layout-lines.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -694,7 +695,7 @@ export function checkLinesAgainstLayout(payload, pageBundles) {
 
 const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向它所注的那段正文的 evidence_id，offset 是夹注在那段正文中的物理位置（前面有几个大字）。注码所在诗句以 after 为准；同一句内具体挂在哪个词语之后，由你依注文内容判断。";
 
-export function buildEbookRules() {
+function baseRuleTexts() {
   return [
     "1. 不翻译、不改写、不补写原书没有的句子；保留繁体字、异体字、人名和原注。",
     "2. 删除扫描机构、数位化、典藏等后加水印，不把版心、页码、书口和刻印信息混入正文。",
@@ -706,6 +707,35 @@ export function buildEbookRules() {
     "8. 辨认题名必须结合字号、栏位、题名后的注文和下一题名位置，不得把正文首句当题名，也不得因换页把同一首诗拆开。较长题名按现代句意添加逗号、句号、冒号或引号；嵌在题名旁的小字注文仍进入 notes，不得混进 title。版面以连续方框、空格或明显缺刻表示缺字时，按每个缺字保留一个“□”，不得猜补。相邻题名之间若同时出现前作续文和后作正文，应按题名所在栏位及五七言句数分别归属；证据不足时保留原边界并写入 issues。",
     "9. 输出前必须逐条执行字段一致性终检：form 若为五绝、七绝，lines 必须恰为四句且每句分别为五字、七字；form 若为五律、七律，lines 必须恰为八句且每句分别为五字、七字。证据不足以修正作品边界时，必须把 form 留空并写入 issues，不得返回已知与句数或字数冲突的体裁。任何拆句、合句、增删句或改题操作后，必须重新核对全部 notes[].position：line 必须指向现存诗句，offset 不得超过对应诗句、title 或 series.title 的 Unicode 字符数；只有来源证据支持时才移动注码，无法确定时保留有效锚点并写入 issues，严禁留下越界 position。",
   ];
+}
+
+const stripNumber = rule => rule.replace(/^\d+\. /u, "");
+const numberRules = rules => rules.map((rule, index) => `${index + 1}. ${stripNumber(rule)}`);
+
+export function buildEbookRules() {
+  return numberRules(baseRuleTexts());
+}
+
+function batchRuleTexts(allowedPages) {
+  return [
+    `本次唯一允许输出的目标页是 ${allowedPages}。context_before 和 context_after 只能判断边界，任何来自这些页的题名、正文、注文都不得输出。程序会逐条检查 source_pages 和 evidence_refs，越界候选会被拒绝。`,
+    "每个条目必须列出目标页 OCR 区域的 evidence_refs；不得虚构 ID。source_pages 必须由这些目标证据所在页组成，不能为空。",
+    "只有 open_entries 中列出的条目可以 action=continue。目标页末作品未完时，只输出目标页实际出现的部分并设 boundary_state=open；下一批再续接。不要为了凑足绝句或律诗而读取 context_after。",
+    "禁止重复已经存在于 open_entries 中的正文。续接时只输出本目标页新增的句子；同一候选内不得重复整首、连续两句或注文。"
+  ];
+}
+
+export function ebookPromptRules(allowedPages, options = {}) {
+  return numberRules([
+    ...baseRuleTexts(),
+    ...(options.layout_mode === "lines" ? [LAYOUT_LINES_RULE] : []),
+    ...batchRuleTexts(allowedPages)
+  ]);
+}
+
+export function ebookPromptVersion(options = {}) {
+  const digest = createHash("sha256").update(ebookPromptRules("<target_pages>", options).join("\n")).digest("hex");
+  return `rules-${digest.slice(0, 12)}`;
 }
 
 /** @deprecated 仅用于解释旧运行记录；新任务使用 buildEbookPrompt。 */
@@ -974,12 +1004,7 @@ export function buildEbookPrompt(documentTitle, pageBundles, previousEntries, le
     `当前项目书名：${JSON.stringify(asText(documentTitle) || "书名待定")}。只把它作为识别上下文，不得凭书名补写正文。`,
     "同一页可能提供两套 OCR。它们不是两篇文本：请逐项比对，以人工校正后的文字为最高优先级，并利用另一套结果补足明显漏字或版面类别。",
     "严格要求：",
-    ...buildEbookRules(),
-    ...(options.layout_mode === "lines" ? [LAYOUT_LINES_RULE] : []),
-    `9. 本次唯一允许输出的目标页是 ${JSON.stringify(allowedPages)}。context_before 和 context_after 只能判断边界，任何来自这些页的题名、正文、注文都不得输出。程序会逐条检查 source_pages 和 evidence_refs，越界候选会被拒绝。`,
-    "10. 每个条目必须列出目标页 OCR 区域的 evidence_refs；不得虚构 ID。source_pages 必须由这些目标证据所在页组成，不能为空。",
-    "11. 只有 open_entries 中列出的条目可以 action=continue。目标页末作品未完时，只输出目标页实际出现的部分并设 boundary_state=open；下一批再续接。不要为了凑足绝句或律诗而读取 context_after。",
-    "12. 禁止重复已经存在于 open_entries 中的正文。续接时只输出本目标页新增的句子；同一候选内不得重复整首、连续两句或注文。",
+    ...ebookPromptRules(JSON.stringify(allowedPages), options),
     "边界示例：若目标页47只有《某诗》题名、上下文页48才出现正文，则本批只输出题名，source_pages=[47]，boundary_state=open；处理第48页时 action=continue 并只输出第48页正文。若上下文页49出现《下一诗》，处理第48页时完全不得输出它。",
     learningContext ? `以下是本项目由修改历史自动提炼的经验。它只用于提示可能的惯例和易错点；当前原图、人工校正文和本批 OCR 证据优先，不得机械套用：\n${learningContext}` : "",
     `输出形状：${JSON.stringify(expected)}`,
@@ -1652,6 +1677,7 @@ export class EbookStore {
           chunk_size: chunkSize, context_overlap: DEFAULT_CONTEXT_OVERLAP,
           adaptive_single_page_fallback: pipeline !== CLASSIC_POETRY_PIPELINE, pipeline,
           validation_mode: validationMode, max_attempts: maxAttempts, layout_mode: layoutMode,
+          prompt_version: ebookPromptVersion({ layout_mode: layoutMode }), generation_config: siliconFlowGenerationConfig(),
           workflow_step_id: workflowStepId || null, manual_prompt: manualPrompt || null,
           base_candidate_run_id: baseCandidateRunId || null },
         input: { document: documentBeforeRun, learning_context: learningContext,
@@ -1676,6 +1702,7 @@ export class EbookStore {
         validation_mode: validationMode,
         max_attempts: maxAttempts,
         layout_mode: layoutMode,
+        prompt_version: ebookPromptVersion({ layout_mode: layoutMode }),
         completed_through: resumeAt - 1,
         chunks: resumeAt === start ? [] : (document.generation.chunks || []),
         open_entries: resumeAt === start ? [] : (document.generation.open_entries || []),
