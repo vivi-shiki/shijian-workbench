@@ -2,6 +2,8 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { BookOpen, CheckCircle2, ChevronDown, Database, Link2 } from "lucide-react";
 import DatasetWorkspace from "./DatasetWorkspace.jsx";
+import OnboardingWorkspace from "./OnboardingWorkspace.jsx";
+import ProjectOverview from "./ProjectOverview.jsx";
 import "./styles.css";
 
 async function fetchJson(url, signal) {
@@ -32,6 +34,8 @@ function mergeLiveData(current, incoming) {
 
 function App() {
   const [projects, setProjects] = React.useState([]);
+  const [projectsLoaded, setProjectsLoaded] = React.useState(false);
+  const [onboardingOpen, setOnboardingOpen] = React.useState(false);
   const [projectId, setProjectId] = React.useState("");
   const [datasets, setDatasets] = React.useState([]);
   const [scope, setScope] = React.useState("");
@@ -56,7 +60,8 @@ function App() {
             ? payload.defaultProjectId
             : visibleProjects[0]?.id || "");
       })
-      .catch((reason) => setError(reason.message));
+      .catch((reason) => setError(reason.message))
+      .finally(() => setProjectsLoaded(true));
   }, []);
 
   React.useEffect(() => {
@@ -154,6 +159,26 @@ function App() {
     return payload;
   }, [projectId]);
 
+  const reviseLiveEntry = React.useCallback(async ({ entryId, manualPrompt, revisionMode, applyMode }) => {
+    const response = await fetch(`/api/projects/${projectId}/ebook/revise-entry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entry_id: entryId, manual_prompt: manualPrompt,
+        revision_mode: revisionMode, apply_mode: applyMode })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || payload.message || "作品修订失败");
+    if (payload.approved && payload.document) {
+      const current = liveCacheRef.current.get(projectId);
+      if (current) {
+        const updated = { ...current, ebook: payload.document };
+        liveCacheRef.current.set(projectId, updated);
+        if (selectionRef.current === `${projectId}:live`) setData(updated);
+      }
+    }
+    return payload;
+  }, [projectId]);
+
   const applyPageRevision = React.useCallback(async ({ runId, candidateHash }) => {
     const response = await fetch(`/api/projects/${projectId}/ebook/candidates/${encodeURIComponent(runId)}/approve`, {
       method: "POST",
@@ -199,8 +224,12 @@ function App() {
     window.history.replaceState(null, "", url);
     setScope(nextScope);
   }
+  if (onboardingOpen || (projectsLoaded && !projectId && !error)) {
+    return <OnboardingWorkspace onClose={projectId ? () => setOnboardingOpen(false) : null}
+      onCreated={(id) => { window.location.href = `/?project=${encodeURIComponent(id)}`; }} />;
+  }
   return (
-    <main className="reader-app">
+    <main className={`reader-app ${data && !data.manifest ? "with-overview" : ""}`}>
       <header className="reader-header">
         <div className="reader-brand">
           <BookOpen size={22} aria-hidden="true" />
@@ -215,6 +244,7 @@ function App() {
           {data?.links?.summary?.coverage != null ? <em><Link2 size={13} /> {Math.round(data.links.summary.coverage * 100)}% 已连接</em> : data && !data.manifest ? <em>未生成连接</em> : null}
         </div>
         <div className="reader-selectors">
+          <button type="button" className="reader-new-project" onClick={() => setOnboardingOpen(true)}>新建项目</button>
           <label className="reader-select-control">
             <span>项目</span>
             <div><select value={projectId} onChange={(event) => selectProject(event.target.value)}>{projects.map((project) => <option key={project.id} value={project.id}>{project.title}</option>)}</select><ChevronDown size={15} aria-hidden="true" /></div>
@@ -225,8 +255,11 @@ function App() {
           </label>
         </div>
       </header>
+      {data && !data.manifest ? <ProjectOverview key={projectId} projectId={projectId}
+        pageRange={livePageRange} resultIds={(data.project?.results || []).filter(item => !item.archived).map(item => item.id)}
+        modelConfigured={data.model_config?.configured} /> : null}
       {error ? <div className="reader-error" role="alert">{error}</div> : null}
-      {data ? <DatasetWorkspace key={`${projectId}:${scope}`} data={data} onPageRequest={data.manifest ? null : loadLivePage} onEnsureRange={data.manifest ? null : loadLiveRange} onRevisePage={data.manifest ? null : reviseLivePage} onApplyPageRevision={data.manifest ? null : applyPageRevision} /> : <div className="reader-loading">正在读取对照资料…</div>}
+      {data ? <DatasetWorkspace key={`${projectId}:${scope}`} data={data} onPageRequest={data.manifest ? null : loadLivePage} onEnsureRange={data.manifest ? null : loadLiveRange} onRevisePage={data.manifest ? null : reviseLivePage} onReviseEntry={data.manifest ? null : reviseLiveEntry} onApplyPageRevision={data.manifest ? null : applyPageRevision} /> : <div className="reader-loading">正在读取对照资料…</div>}
     </main>
   );
 }

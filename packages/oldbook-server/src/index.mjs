@@ -1,12 +1,20 @@
 import express from "express";
 import fs from "node:fs/promises";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { HistoryStore } from "../../oldbook-core/src/change-history.mjs";
 import { EbookStore } from "../../oldbook-core/src/ebook-store.mjs";
 import { EbookCandidates } from "../../oldbook-core/src/ebook-candidates.mjs";
+import { EbookReview } from "../../oldbook-core/src/ebook-review.mjs";
 import { ProjectStore } from "../../oldbook-core/src/project-store.mjs";
 import { DatasetStore } from "../../oldbook-core/src/dataset-store.mjs";
+import { planEntryRevision, assertSingleEntryCandidate } from "../../oldbook-core/src/desktop-work-units.mjs";
+import { JobQueue, summarizeProject, estimateModelCost } from "../../oldbook-core/src/desktop-jobs.mjs";
+import { createProjectBackup, verifyProjectBackup, restoreProjectBackup,
+  pruneBackups } from "../../oldbook-core/src/desktop-portability.mjs";
+import { previewSources, createImportedProject, createSampleProject, checkModelConnection,
+  createSourceAdapters } from "../../oldbook-core/src/desktop-onboarding.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "../../..");
@@ -14,15 +22,35 @@ for (const envFile of [".env.local", ".env"]) {
   try { process.loadEnvFile(path.join(rootDir, envFile)); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
 }
-const projectsRoot = path.join(rootDir, "data", "projects");
+const projectsRoot = path.resolve(process.env.OLDBOOK_PROJECTS_ROOT || path.join(rootDir, "data", "projects"));
 const historyStore = new HistoryStore(projectsRoot);
 const store = new ProjectStore(projectsRoot, historyStore);
 const ebookStore = new EbookStore(projectsRoot, store, historyStore);
 const ebookCandidates = new EbookCandidates(historyStore);
+const ebookReview = new EbookReview(projectsRoot, historyStore, {
+  skillPath: path.join(rootDir, "packages", "oldbook-skills", "oldbook-poetry-structuring", "SKILL.md")
+});
 const datasetStore = new DatasetStore(projectsRoot, rootDir);
+const jobQueue = new JobQueue({ directory: path.join(projectsRoot, ".desktop-jobs"), runners: {
+  structure: async ({ project_id: projectId, start_page: startPage, end_page: endPage,
+    result_ids: resultIds, chunk_size: chunkSize, checkpoint, report, signal }) => {
+    const first = Math.max(startPage, (checkpoint?.completed || startPage - 1) + 1);
+    const runs = checkpoint?.runs || [];
+    for (let page = first; page <= endPage; page += chunkSize) {
+      if (signal.aborted) throw signal.reason;
+      const end = Math.min(endPage, page + chunkSize - 1);
+      const result = await ebookStore.run(projectId, { start_page: page, end_page: end,
+        result_ids: resultIds, chunk_size: chunkSize });
+      runs.push(result.candidate.run_id);
+      await report({ completed: end, total: endPage, checkpoint: { completed: end, runs: [...runs] },
+        last_run_id: result.candidate.run_id });
+    }
+  }
+} });
 
 const app = express();
 app.use(express.json({ limit: "50mb" }));
+app.use("/data/projects", express.static(projectsRoot));
 app.use("/data", express.static(path.join(rootDir, "data")));
 
 function safeProjectId(projectId) {
@@ -206,6 +234,61 @@ app.get("/api/projects", async (_req, res) => {
   });
 });
 
+app.post("/api/onboarding/preview", async (req, res) => {
+  res.json(await previewSources(req.body?.sources));
+});
+
+app.post("/api/onboarding/create", async (req, res) => {
+  const sources = req.body?.sources;
+  const plan = await previewSources(sources);
+  const id = req.body?.id || `book-${crypto.randomBytes(5).toString("hex")}`;
+  const project = await createImportedProject({ root: projectsRoot, id,
+    title: req.body?.title, plan, adapters: createSourceAdapters() });
+  res.status(201).json({ id: project.id, title: project.title, pages: plan.page_count });
+});
+
+app.post("/api/onboarding/sample", async (_req, res) => {
+  const filename = path.join(projectsRoot, "sample-poetry", "project.json");
+  const existing = await fs.readFile(filename, "utf8").then(JSON.parse).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  const project = existing || await createSampleProject(projectsRoot);
+  res.status(existing ? 200 : 201).json({ id: project.id, title: project.title, pages: 1 });
+});
+
+app.post("/api/onboarding/model-check", async (req, res) => {
+  res.json(await checkModelConnection({ baseUrl: req.body?.baseUrl, apiKey: req.body?.apiKey }));
+});
+
+app.post("/api/backups/verify", async (req, res) => {
+  if (typeof req.body?.backup_file !== "string" || !req.body.backup_file) {
+    throw Object.assign(new Error("请选择备份包"), { status: 400 });
+  }
+  res.json(await verifyProjectBackup({ backupFile: req.body.backup_file }));
+});
+
+app.post("/api/backups/restore", async (req, res) => {
+  if (typeof req.body?.backup_file !== "string" || !req.body.backup_file) {
+    throw Object.assign(new Error("请选择备份包"), { status: 400 });
+  }
+  const result = await restoreProjectBackup({ backupFile: req.body.backup_file, projectsRoot });
+  res.status(201).json(result);
+});
+
+app.post("/api/projects/:projectId/backup", async (req, res) => {
+  const projectId = safeProjectId(req.params.projectId);
+  await store.index(projectId);
+  const backupDir = path.join(projectsRoot, ".backups");
+  const automatic = !req.body?.output_file;
+  const outputFile = automatic
+    ? path.join(backupDir, `${projectId}-${new Date().toISOString().replace(/[:.]/g, "-")}.shijian`)
+    : path.resolve(req.body.output_file);
+  const created = await createProjectBackup({ projectDirectory: path.join(projectsRoot, projectId), outputFile });
+  if (automatic) await pruneBackups({ directory: backupDir, keep: 5 });
+  res.status(201).json(created);
+});
+
 app.get("/api/projects/:projectId/reader", async (req, res) => {
   try {
     const projectId = safeProjectId(req.params.projectId);
@@ -231,6 +314,63 @@ app.get("/api/projects/:projectId/reader", async (req, res) => {
       message: error.message
     });
   }
+});
+
+app.get("/api/projects/:projectId/overview", async (req, res) => {
+  const projectId = safeProjectId(req.params.projectId);
+  const [project, ebook, jobs] = await Promise.all([store.view(projectId), ebookStore.read(projectId), jobQueue.list(projectId)]);
+  const regions = project.pages.flatMap(page => page.regions || []);
+  res.json({ overview: summarizeProject({ pages: project.pages, regions,
+    entries: ebook.document.entries, jobs }), jobs });
+});
+
+app.post("/api/projects/:projectId/jobs/estimate", async (req, res) => {
+  const project = await store.index(safeProjectId(req.params.projectId));
+  const start = Number(req.body?.start_page) || project.source?.pages?.[0]?.page_number || 1;
+  const end = Number(req.body?.end_page) || project.source?.pages?.at(-1)?.page_number || start;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || end < start ||
+      end > (project.source?.pages?.at(-1)?.page_number || 0)) {
+    throw Object.assign(new Error("页码范围无效"), { status: 400 });
+  }
+  const price = Number(process.env.SILICONFLOW_PRICE_PER_MILLION_TOKENS);
+  res.json({ estimate: estimateModelCost({ pages: end - start + 1, tokensPerPage: 2000,
+    pricePerMillionTokens: price > 0 ? price : undefined,
+    budget: req.body?.budget == null ? undefined : Number(req.body.budget) }),
+  page_range: { start, end }, warning: "模型费用为估计值，实际消耗以服务商账单为准。" });
+});
+
+app.post("/api/projects/:projectId/jobs", async (req, res) => {
+  const projectId = safeProjectId(req.params.projectId);
+  if (req.body?.type !== "structure") throw Object.assign(new Error("仅支持结构化任务"), { status: 400 });
+  if (req.body?.confirm_cost !== true) throw Object.assign(new Error("请先确认模型费用与处理时间"), { status: 400 });
+  const project = await store.index(projectId);
+  const start = Number(req.body.start_page) || project.source?.pages?.[0]?.page_number || 1;
+  const end = Number(req.body.end_page) || project.source?.pages?.at(-1)?.page_number || start;
+  const chunkSize = Number(req.body.chunk_size) || 5;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || end < start ||
+      end > (project.source?.pages?.at(-1)?.page_number || 0) ||
+      !Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > 20) {
+    throw Object.assign(new Error("页码或分批大小无效"), { status: 400 });
+  }
+  const resultIds = (req.body.result_ids || []).filter(id =>
+    project.results.some(item => item.id === id && !item.archived)).slice(0, 2);
+  if (!resultIds.length) throw Object.assign(new Error("请先选择 OCR 结果"), { status: 400 });
+  const price = Number(process.env.SILICONFLOW_PRICE_PER_MILLION_TOKENS);
+  const estimate = estimateModelCost({ pages: end - start + 1, tokensPerPage: 2000,
+    pricePerMillionTokens: price > 0 ? price : undefined,
+    budget: req.body.budget == null ? undefined : Number(req.body.budget) });
+  if (estimate.over_budget) throw Object.assign(new Error("预计费用超过设定预算"), { status: 400 });
+  res.status(202).json({ job: await jobQueue.enqueue({ type: "structure", project_id: projectId,
+    start_page: start, end_page: end, result_ids: resultIds, chunk_size: chunkSize }), estimate });
+});
+
+app.post("/api/projects/:projectId/jobs/:jobId/:action", async (req, res) => {
+  const projectId = safeProjectId(req.params.projectId);
+  const job = await jobQueue.get(req.params.jobId);
+  if (job.project_id !== projectId) throw Object.assign(new Error("任务不属于该项目"), { status: 404 });
+  const action = req.params.action;
+  if (!["pause", "resume", "cancel"].includes(action)) throw Object.assign(new Error("无效任务操作"), { status: 400 });
+  res.json({ job: await jobQueue[action](job.id) });
 });
 
 app.get("/api/project/:projectId", async (req, res) => {
@@ -318,6 +458,41 @@ app.post("/api/projects/:projectId/ebook/revise-page", async (req, res) => {
   res.json(result);
 });
 
+app.post("/api/projects/:projectId/ebook/revise-entry", async (req, res) => {
+  const projectId = safeProjectId(req.params.projectId);
+  const manualPrompt = String(req.body?.manual_prompt || "").trim();
+  if (!manualPrompt || manualPrompt.length > 6000) {
+    throw Object.assign(new Error("请输入不超过 6000 字的作品修订要求"), { status: 400 });
+  }
+  const document = (await ebookStore.read(projectId)).document;
+  const project = await store.index(projectId);
+  const availableResults = (document.source?.result_ids || [])
+    .filter(id => project.results.some(result => result.id === id && !result.archived));
+  if (!availableResults.length) availableResults.push(...project.results.filter(result => !result.archived)
+    .slice(0, 2).map(result => result.id));
+  const plan = planEntryRevision(document, req.body?.entry_id, availableResults.slice(0, 2));
+  const singleRevision = req.body?.revision_mode === "single_revision";
+  const directOverwrite = req.body?.apply_mode === "direct_overwrite";
+  const task = { schema_version: 1, id: `desktop-entry-${plan.entry_ids[0]}-${Date.now()}`,
+    mode: "structure", scope: "local", category: "单首作品修订", entry_ids: plan.entry_ids,
+    result_ids: plan.result_ids, rules: [
+      "本次只修订目标作品，其他作品即使同页也只能作为上下文，不得增删、重排或修改。",
+      `用户本次要求（最高优先级）：${manualPrompt}`
+    ], ...(singleRevision ? { revision_mode: "single_revision" } : {}),
+    ...(directOverwrite ? { apply_mode: "direct_overwrite" } : {}) };
+  const revision = await ebookReview.generate(projectId, task);
+  assertSingleEntryCandidate(document, revision.candidate, plan.entry_ids[0]);
+  if (directOverwrite) {
+    const saved = await ebookCandidates.approve(projectId, revision.run_id, {
+      candidate_hash: revision.candidate_hash, note: "用户选择直接覆盖此作品修订",
+      channel: "desktop", requested_by: "human"
+    }, ebookStore, auditFromRequest(req, { actor: "human", source: "desktop-entry-revision" }));
+    res.json({ revision, approved: true, document: saved.document, plan });
+    return;
+  }
+  res.json({ revision, approved: false, plan });
+});
+
 app.post("/api/projects/:projectId/ebook/revise-page/:runId/apply", async (req, res) => {
   res.json(await ebookCandidates.approve(safeProjectId(req.params.projectId), req.params.runId, req.body, ebookStore,
     auditFromRequest(req, { actor: "human", source: "web-page-revision", channel: "web", requested_by: "human" })));
@@ -397,6 +572,7 @@ app.use((error, _req, res, _next) => {
   res.status(error.status || 500).json({ error: error.message });
 });
 
+await jobQueue.recoverInterrupted();
 app.listen(3100, "127.0.0.1", () => {
   console.log("API listening on http://127.0.0.1:3100");
   historyStore.startMonitoring();

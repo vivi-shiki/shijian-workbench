@@ -10,9 +10,11 @@
     "web": "vite --config packages/oldbook-review/vite.config.js --host 127.0.0.1",
     "build": "vite build --config packages/oldbook-review/vite.config.js",
     "test": "node --test packages/oldbook-core/test/*.test.mjs packages/oldbook-review/test/*.test.mjs",
+    "test:desktop": "node --test packages/oldbook-desktop/test/*.test.mjs",
     "test:ocr": "python -m unittest discover -s packages/oldbook-cli/test/ocr -v",
     "ebook:generate": "node packages/oldbook-cli/src/ebook.mjs generate",
     "ebook:evaluate": "node packages/oldbook-cli/src/ebook.mjs evaluate",
+    "eval": "node packages/oldbook-cli/src/eval.mjs",
     "ebook:apply": "node packages/oldbook-cli/src/ebook.mjs apply",
     "ebook:candidates": "node packages/oldbook-cli/src/ebook.mjs list",
     "mcp": "node packages/oldbook-mcp/src/server.mjs",
@@ -37,13 +39,15 @@
     "ocr:remote-paddlevl": "python packages/oldbook-cli/src/ocr/run_remote_paddlevl.py"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.15.0",
+    "@napi-rs/canvas": "^1.0.13",
     "@vitejs/plugin-react": "^6.1.1",
     "concurrently": "^9.2.1",
     "express": "^5.2.1",
     "lucide-react": "^0.562.0",
-    "vite": "^8.0.0",
+    "pdfjs-dist": "^6.4.299",
     "react": "^19.2.3",
-    "react-dom": "^19.2.3"
-  },
-  "devDependencies": {}
+    "react-dom": "^19.2.3",
+    "vite": "^8.0.0"
+  }
 }
