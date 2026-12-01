@@ -21,7 +21,7 @@ export const REVISION_PRESETS = Object.freeze([
     id: "notes",
     label: "注文与锚点",
     summary: "复核注文文字、归属、拆合和精确 offset",
-    prompt: "请重点复核注文内容、所属作品与精确锚点。小字注文不得混入 title 或 lines，注文中的引诗也不得当作正文；每条注文应紧随其所属单诗，不得汇总到组末或挂到相邻作品。根据注文引文和原版小字位置设置 position：诗句使用 field=lines、从 1 开始的 line 和被注词语后的 Unicode 字符 offset，题下注使用 field=title，组题下注使用 field=series；不得机械挂在句末。同一句不同词语的注文分别定位，解释多个位置的注文按语义合理拆分。notes[].text 只调整标点、书名号和空白，不得增删改原文字词。"
+    prompt: "请重点复核注文内容、所属作品与精确锚点。小字注文不得混入 title 或 lines，注文中的引诗也不得当作正文；每条注文应紧随其所属单诗，不得汇总到组末或挂到相邻作品。根据注文引文和原版小字位置设置 position：诗句使用 field=lines、从 1 开始的 line 和被注词语后的 Unicode 字符 offset，题下注使用 field=title，组题下注使用 field=series；找不到具体被注词语时才挂在该句句末（句末标点之前），不得机械挂在句末。同一句不同词语的注文分别定位，解释多个位置的注文按语义合理拆分。notes[].text 只调整标点、书名号和空白，不得增删改原文字词。"
   }
 ]);
 

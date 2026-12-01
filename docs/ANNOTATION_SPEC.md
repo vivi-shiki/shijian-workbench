@@ -111,6 +111,8 @@ Page、Region、Fragment、Work、Note、Issue、Case 和 Run 都必须有稳定
 
 两者格式相同：`{field: "lines", line: 从 1 开始的行号, offset: 该行第几个 Unicode 字符之后}`。例：两句诗印在同一列、夹注排在第二句之后、注文讲的是第一句的词语时，`layout_position` 指向第二句末，`position` 指向第一句中被注词语之后。
 
+前台显示注码一律使用 `position`：挂在被注词语之后；找不到具体被注词语时，挂在夹注纸面所跟那一句的句末（句末标点之前）。`layout_position` 只用于溯源和评测，不决定显示位置。
+
 已冻结的数据集只有 `position`。补记 `layout_position` 或修正 `position` 时，应另建修订版数据集，原版本保持不变。
 
 ## 6. 原始证据制作

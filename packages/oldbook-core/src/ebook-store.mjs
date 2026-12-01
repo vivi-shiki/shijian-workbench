@@ -153,6 +153,15 @@ function codePointEnd(source, marker) {
   return null;
 }
 
+// Offset just before the sentence's trailing punctuation: where a note mark
+// goes when no glossed word can be found.
+export function sentenceEndOffset(line) {
+  const chars = Array.from(String(line ?? ""));
+  let end = chars.length;
+  while (end > 0 && /[\p{P}\s]/u.test(chars[end - 1])) end -= 1;
+  return end;
+}
+
 function defaultNotePosition(entry) {
   if (asText(entry.title)) return { field: "title", offset: [...asText(entry.title)].length };
   if (asText(entry.series?.title)) return { field: "series", offset: [...asText(entry.series.title)].length };
@@ -183,9 +192,14 @@ function normalizeGeneratedNotes(value, entry) {
     }
     if (!note || typeof note !== "object" || !asText(note.text)) return [];
     const requested = normalizeNotePosition(note.position);
-    const position = requested && positionFitsEntry(requested, entry) ? requested : locateMarker(entry, note.marker);
     const layout = normalizeNotePosition(note.layout_position);
-    const layoutPosition = layout && positionFitsEntry(layout, entry) ? { layout_position: layout } : {};
+    const layoutFits = layout && positionFitsEntry(layout, entry);
+    const layoutPosition = layoutFits ? { layout_position: layout } : {};
+    const sentenceEnd = layoutFits && layout.field === "lines"
+      ? { field: "lines", line: layout.line, offset: sentenceEndOffset(entry.lines[layout.line - 1]) }
+      : null;
+    const position = requested && positionFitsEntry(requested, entry) ? requested
+      : asText(note.marker) ? locateMarker(entry, note.marker) : sentenceEnd || locateMarker(entry, note.marker);
     return position ? [{ position, text: asText(note.text), ...layoutPosition }] : [];
   });
 }
@@ -771,7 +785,7 @@ export function checkLinesAgainstLayout(payload, pageBundles) {
   return warnings;
 }
 
-const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。纸面位置由程序另记为 layout_position，你不必输出。notes[].position 只记录语义位置：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），把 position 挂在该词语之后；找不到被注词语时才沿用纸面位置。";
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。纸面位置由程序另记为 layout_position，你不必输出。notes[].position 只记录语义位置：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），把 position 挂在该词语之后；找不到具体被注词语时，挂在纸面所跟那一句的句末（句末标点之前）。";
 
 function baseRuleTexts() {
   return [
@@ -779,7 +793,7 @@ function baseRuleTexts() {
     "2. 删除扫描机构、数位化、典藏等后加水印，不把版心、页码、书口和刻印信息混入正文。",
     "3. 恢复竖排从右到左、每栏从上到下的阅读顺序。大字正文旁的双行小字通常是逐句注文，不得混入诗句。",
     "4. 卷名、年次（如乙卯年、丙辰年）和其他目录标题不能遗漏。所有目录标题都使用 kind=heading，并用数字 heading_level=1..6 表示抽象层级（1 最高）；通常卷名为 1、卷内年次为 2，但应按原书实际目录关系判断，不把年份写进某首诗的 title/subtitle。作品组题使用 series，不属于目录层级。扉页题字、卷端撰注者、出版题记等使用 book_text。作者传使用 biography 和 prose。",
-    "5. 诗歌放入 lines，lines 的每个数组元素必须是一个完整诗句并带现代标点，不得把两句、四句或整首粘成一个元素。绝句、律诗的奇数句末通常用逗号，偶数句末通常用句号；前台会把相邻两句合为一个排版段落，所以 JSON 中仍须一项一句。古体诗依句意断句，一般也以相邻两句为一个语意段。词、曲必须按词牌或曲牌句式断句，并用一个空字符串作为上下阕分隔。散文放入 prose；夹注放入 notes。小字中的引诗、典故和自注，即使恰好是五言或七言，也不得为凑足绝句或律诗句数而放入 lines；紧接“某人诗也”“自注”“详案”等说明的引文应保留在 notes。若去除注文后大字正文只有四句，就按四句保存，不得用注文补成八句。每条注必须用 position 记录圈号插入位置，不得用所注的几个字或整句作为 marker：诗句位置为 {field:'lines',line:从1开始的行号,offset:该行第几个Unicode字符后}，独立题下注为 {field:'title',offset:标题第几个Unicode字符后}，组题下注为 {field:'series',offset:组题第几个Unicode字符后}。必须先从注文内容和原版位置找出被注的具体词语，再把 offset 设在该词语之后；不得为省事统一挂在诗句末尾，也不得把同句中所注词语不同的两条注文合并。notes[].text 必须按完整句意添加现代中文标点，正确断开书名、人名、篇名、引诗和按语，不得只在末尾机械加句号，也不得改变任何原文字词。注文中的书名、篇名一律使用全角书名号《》，不得一部分加书名号、一部分保留裸写；书名下的篇章合写为《书名·篇名》，作者加作品名写为“作者《作品名》”，书名与篇名分别出现时分别加书名号。例：《诗·魏风·葛屦》：掺掺女手。《吴越春秋》：越王愁心苦志。庾信《愁赋》：攻许愁城终不破。《晋书·阮籍传》：车驾所穷，辄痛哭而返。《韩非子》有《孤愤》篇。《楚辞》有《卜居》篇。《宋史·王陶传》：微时苦贫。《魏志·管辂传》：倚树哀吟。《虞翻别传》：死以青蝇为吊客。只有作品名不明、仅作泛称的“陆游诗：……”或“李贺诗：……”不加书名号；单独的“书曰”“诗云”等引述语也不是书名。输出前逐条扫描 notes[].text，确认每个可识别的书名和篇名都已成对使用《》。书名号只属于现代标点，不得借此改动原文字词。序题附近出现的署名只有版面明确表明作者关系时才写入 author，不能从文末落款臆造标题作者。",
+    "5. 诗歌放入 lines，lines 的每个数组元素必须是一个完整诗句并带现代标点，不得把两句、四句或整首粘成一个元素。绝句、律诗的奇数句末通常用逗号，偶数句末通常用句号；前台会把相邻两句合为一个排版段落，所以 JSON 中仍须一项一句。古体诗依句意断句，一般也以相邻两句为一个语意段。词、曲必须按词牌或曲牌句式断句，并用一个空字符串作为上下阕分隔。散文放入 prose；夹注放入 notes。小字中的引诗、典故和自注，即使恰好是五言或七言，也不得为凑足绝句或律诗句数而放入 lines；紧接“某人诗也”“自注”“详案”等说明的引文应保留在 notes。若去除注文后大字正文只有四句，就按四句保存，不得用注文补成八句。每条注必须用 position 记录圈号插入位置，不得用所注的几个字或整句作为 marker：诗句位置为 {field:'lines',line:从1开始的行号,offset:该行第几个Unicode字符后}，独立题下注为 {field:'title',offset:标题第几个Unicode字符后}，组题下注为 {field:'series',offset:组题第几个Unicode字符后}。必须先从注文内容和原版位置找出被注的具体词语，再把 offset 设在该词语之后；找不到具体被注词语时才挂在该句句末（句末标点之前），不得为省事统一挂在诗句末尾，也不得把同句中所注词语不同的两条注文合并。notes[].text 必须按完整句意添加现代中文标点，正确断开书名、人名、篇名、引诗和按语，不得只在末尾机械加句号，也不得改变任何原文字词。注文中的书名、篇名一律使用全角书名号《》，不得一部分加书名号、一部分保留裸写；书名下的篇章合写为《书名·篇名》，作者加作品名写为“作者《作品名》”，书名与篇名分别出现时分别加书名号。例：《诗·魏风·葛屦》：掺掺女手。《吴越春秋》：越王愁心苦志。庾信《愁赋》：攻许愁城终不破。《晋书·阮籍传》：车驾所穷，辄痛哭而返。《韩非子》有《孤愤》篇。《楚辞》有《卜居》篇。《宋史·王陶传》：微时苦贫。《魏志·管辂传》：倚树哀吟。《虞翻别传》：死以青蝇为吊客。只有作品名不明、仅作泛称的“陆游诗：……”或“李贺诗：……”不加书名号；单独的“书曰”“诗云”等引述语也不是书名。输出前逐条扫描 notes[].text，确认每个可识别的书名和篇名都已成对使用《》。书名号只属于现代标点，不得借此改动原文字词。序题附近出现的署名只有版面明确表明作者关系时才写入 author，不能从文末落款臆造标题作者。",
     "6. 组诗必须拆成一首一个 poem 条目，并用相同 series.title、递增 series.index 和可确认的 series.total 关联。组诗总题只能写在 series.title；除非原书另有子题，各首 title 留空，禁止把总题或首句复制为每首题名。若版面上“感怀杂咏”一类总题只出现一次，后面连续多首诗都应写为 title=''、series.title='感怀杂咏'，不得让每首 poem 的 title 都重复“感怀杂咏”。只有版面确实再次印出同一题名时，才能新建同名 title。前台依据 series.index 显示“其一、其二”等中文序次，JSON 只记录数字。近体诗按每句字数、句数、偶数句押韵及版面题名共同判体：七绝为四个七言句，七律为八个七言句，五绝为四个五言句，五律为八个五言句。没有独立题名的连续作品不得用首句冒充题名，应结合上方总题建立 series。古体诗、乐府、词、曲、联句等须按原书题名、体式、分阕和版面边界处理，不得强行套用绝句或律诗句数。每首的 notes 必须紧随该首保存，不得汇总到组末。",
     "7. 序跋、传记等 prose 必须按文意添加现代中文标点，并按论旨转换、叙事阶段、评议、作序缘起和落款划分自然段，以两个换行符分段；不要按固定字数机械断句或分段。只能增加标点和空白，不得改变字词。无法确认的字或边界不要擅断，在 issues 中记录候选；不要使用 Markdown。",
     "8. 辨认题名必须结合字号、栏位、题名后的注文和下一题名位置，不得把正文首句当题名，也不得因换页把同一首诗拆开。较长题名按现代句意添加逗号、句号、冒号或引号；嵌在题名旁的小字注文仍进入 notes，不得混进 title。版面以连续方框、空格或明显缺刻表示缺字时，按每个缺字保留一个“□”，不得猜补。相邻题名之间若同时出现前作续文和后作正文，应按题名所在栏位及五七言句数分别归属；证据不足时保留原边界并写入 issues。",
