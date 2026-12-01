@@ -72,10 +72,42 @@ function lcsLength(a, b) {
   return previous[right.length];
 }
 
+// Han characters of the entry's lines before (line, offset); offset counts
+// every character of the punctuated line, the result only Han ones.
+function hanIndex(lines, line, offset) {
+  let index = 0;
+  for (let i = 0; i < line - 1 && i < lines.length; i += 1) index += han(lines[i]).length;
+  return index + han(Array.from(String(lines[line - 1] ?? "")).slice(0, offset).join("")).length;
+}
+
+function lineOfHanIndex(hanLines, index) {
+  let accumulated = 0;
+  for (let i = 0; i < hanLines.length; i += 1) {
+    if (index <= accumulated + hanLines[i].length) return i + 1;
+    accumulated += hanLines[i].length;
+  }
+  return hanLines.length || null;
+}
+
+// Maps a boundary after `index` characters of `a` to the matching boundary in `b`.
+function mapBoundary(a, b, index) {
+  if (index <= 0) return 0;
+  let ia = 0;
+  let ib = 0;
+  for (const step of alignChars(a, b)) {
+    if (step.op !== "ins") ia += 1;
+    if (step.op !== "del") ib += 1;
+    if (ia === index && step.op !== "ins") return ib;
+  }
+  return ib;
+}
+
 function lineNotes(document, key = "position") {
   return (document?.entries || []).flatMap(entry => (entry.notes || [])
     .filter(note => note[key]?.field === "lines")
-    .map(note => ({ text: han(note.text), line: han(entry.lines?.[note[key].line - 1]), offset: note[key].offset })));
+    .map(note => ({ text: han(note.text), line: han(entry.lines?.[note[key].line - 1]), offset: note[key].offset,
+      entry, hanLines: (entry.lines || []).map(han), index: hanIndex(entry.lines || [], note[key].line, note[key].offset),
+      lineNumber: note[key].line })));
 }
 
 // Agreement of note positions for one position kind: "position" is the
@@ -86,6 +118,8 @@ function notePositionAgreement(candidate, gold, key) {
   let matched = 0;
   let sameLine = 0;
   let samePosition = 0;
+  let alignedLine = 0;
+  let alignedPosition = 0;
   for (const note of goldNotes) {
     let best = null;
     let bestScore = 0;
@@ -96,10 +130,14 @@ function notePositionAgreement(candidate, gold, key) {
     if (!best || bestScore < 0.6) continue;
     matched += 1;
     if (best.line === note.line) { sameLine += 1; if (best.offset === note.offset) samePosition += 1; }
+    const mapped = mapBoundary(best.hanLines.join(""), note.hanLines.join(""), best.index);
+    if (lineOfHanIndex(note.hanLines, mapped) === note.lineNumber) alignedLine += 1;
+    if (mapped === note.index) alignedPosition += 1;
   }
   const total = goldNotes.length;
   const ratio = value => (total ? Math.round(value / total * 10000) / 10000 : null);
-  return { gold: total, matched, exact_line: ratio(sameLine), exact_position: ratio(samePosition) };
+  return { gold: total, matched, exact_line: ratio(sameLine), exact_position: ratio(samePosition),
+    aligned_line: ratio(alignedLine), aligned_position: ratio(alignedPosition) };
 }
 
 export function evaluateCandidate(candidate, gold) {
