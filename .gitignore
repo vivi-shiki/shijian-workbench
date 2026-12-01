@@ -1,6 +1,8 @@
 # Node dependencies and build output
 node_modules/
 dist/
+out/
+*.shijian
 .vite/
 coverage/
 *.tsbuildinfo

@@ -4,6 +4,7 @@ import { BookOpen, CheckCircle2, ChevronDown, Database, Link2 } from "lucide-rea
 import DatasetWorkspace from "./DatasetWorkspace.jsx";
 import OnboardingWorkspace from "./OnboardingWorkspace.jsx";
 import ProjectOverview from "./ProjectOverview.jsx";
+import DesktopSettings from "./DesktopSettings.jsx";
 import "./styles.css";
 
 async function fetchJson(url, signal) {
@@ -36,6 +37,7 @@ function App() {
   const [projects, setProjects] = React.useState([]);
   const [projectsLoaded, setProjectsLoaded] = React.useState(false);
   const [onboardingOpen, setOnboardingOpen] = React.useState(false);
+  const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [projectId, setProjectId] = React.useState("");
   const [datasets, setDatasets] = React.useState([]);
   const [scope, setScope] = React.useState("");
@@ -228,6 +230,7 @@ function App() {
     return <OnboardingWorkspace onClose={projectId ? () => setOnboardingOpen(false) : null}
       onCreated={(id) => { window.location.href = `/?project=${encodeURIComponent(id)}`; }} />;
   }
+  if (settingsOpen) return <DesktopSettings onClose={() => setSettingsOpen(false)} />;
   return (
     <main className={`reader-app ${data && !data.manifest ? "with-overview" : ""}`}>
       <header className="reader-header">
@@ -245,6 +248,7 @@ function App() {
         </div>
         <div className="reader-selectors">
           <button type="button" className="reader-new-project" onClick={() => setOnboardingOpen(true)}>新建项目</button>
+          <button type="button" className="reader-new-project" onClick={() => setSettingsOpen(true)}>设置</button>
           <label className="reader-select-control">
             <span>项目</span>
             <div><select value={projectId} onChange={(event) => selectProject(event.target.value)}>{projects.map((project) => <option key={project.id} value={project.id}>{project.title}</option>)}</select><ChevronDown size={15} aria-hidden="true" /></div>
