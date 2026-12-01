@@ -200,9 +200,11 @@ function normalizeGeneratedNotes(value, entry) {
       : null;
     const candidate = normalizeNotePosition(note.candidate_position);
     const candidateFits = candidate && positionFitsEntry(candidate, entry) ? candidate : null;
+    const programPosition = candidateFits || sentenceEnd;
     const position = requested && positionFitsEntry(requested, entry) ? requested
-      : asText(note.marker) ? locateMarker(entry, note.marker) : candidateFits || sentenceEnd || locateMarker(entry, note.marker);
-    return position ? [{ position, text: asText(note.text), ...layoutPosition }] : [];
+      : asText(note.marker) ? locateMarker(entry, note.marker) : programPosition || locateMarker(entry, note.marker);
+    return position ? [{ position, text: asText(note.text), ...layoutPosition,
+      ...(programPosition ? { program_position: programPosition } : {}) }] : [];
   });
 }
 
@@ -382,7 +384,8 @@ export function mergeGenerated(document, payload, pageStart, pageEnd, options = 
       const shiftLine = position => position?.field === "lines" ? { ...position, line: position.line + lineOffset } : position;
       const continuationNotes = normalized.notes.map(note => ({
         ...note, position: shiftLine(note.position),
-        ...(note.layout_position ? { layout_position: shiftLine(note.layout_position) } : {})
+        ...(note.layout_position ? { layout_position: shiftLine(note.layout_position) } : {}),
+        ...(note.program_position ? { program_position: shiftLine(note.program_position) } : {})
       }));
       const combinedEntry = { ...normalized, lines: [...target.lines, ...normalized.lines] };
       const absoluteContinuationNotes = (Array.isArray(raw.notes) ? raw.notes : []).flatMap(note => {

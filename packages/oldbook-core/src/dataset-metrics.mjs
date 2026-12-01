@@ -112,9 +112,9 @@ function lineNotes(document, key = "position") {
 
 // Agreement of note positions for one position kind: "position" is the
 // semantic place (after the glossed word), "layout_position" the page place.
-function notePositionAgreement(candidate, gold, key) {
+function notePositionAgreement(candidate, gold, key, candidateKey = key) {
   const goldNotes = lineNotes(gold, key);
-  const candidateNotes = lineNotes(candidate, key);
+  const candidateNotes = lineNotes(candidate, candidateKey);
   let matched = 0;
   let sameLine = 0;
   let samePosition = 0;
@@ -158,6 +158,8 @@ export function evaluateCandidate(candidate, gold) {
     },
     note_lines: notePositionAgreement(candidate, gold, "position"),
     layout_note_lines: notePositionAgreement(candidate, gold, "layout_position"),
+    // Program-only baseline: candidate positions scored against the semantic gold.
+    program_note_lines: notePositionAgreement(candidate, gold, "position", "program_position"),
     entries: { gold: gold?.entries?.length || 0, candidate: candidate?.entries?.length || 0 }
   };
 }
