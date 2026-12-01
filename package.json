@@ -38,6 +38,7 @@
     "ocr:remote-paddlevl": "python packages/oldbook-cli/src/ocr/run_remote_paddlevl.py"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.15.0",
     "@napi-rs/canvas": "^1.0.13",
     "@vitejs/plugin-react": "^6.1.1",
     "concurrently": "^9.2.1",
