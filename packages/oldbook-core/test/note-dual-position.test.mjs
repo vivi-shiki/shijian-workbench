@@ -76,7 +76,7 @@ test("display rule: a missing or invalid semantic position falls back to the end
 });
 
 test("display rule: both rule sets tell the model to use the sentence end when no glossed word is found", () => {
-  for (const options of [{}, { layout_mode: "lines" }]) {
+  for (const options of [{ glossed_notes: true }, { layout_mode: "lines", glossed_notes: true }]) {
     assert.match(ebookPromptRules("[21]", options).join("\n"), /找不到[^。]*被注词语[^。]*句末/);
   }
 });
