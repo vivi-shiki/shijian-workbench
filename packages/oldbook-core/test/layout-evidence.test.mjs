@@ -63,3 +63,10 @@ test("R2.6 note text placed in lines is flagged and retryable", () => {
   assert.ok(RETRYABLE_DIAGNOSTIC_CODES.includes("note_text_in_lines"));
   assert.equal(JSON.stringify(warnings).includes("甲甲"), false, "diagnostics carry positions, not text");
 });
+
+test("R2.6 the retry prompt explains note_text_in_lines", async () => {
+  const { buildClassicRetryPrompt } = await import("../src/ebook-store.mjs");
+  const prompt = buildClassicRetryPrompt([{ code: "note_text_in_lines", entry_index: 0, lines: [2] }]);
+  assert.match(prompt, /note_text_in_lines 表示/);
+  assert.match(prompt, /"lines":\[2\]/);
+});
