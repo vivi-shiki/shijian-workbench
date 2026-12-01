@@ -1,0 +1,198 @@
+// Algorithmic page layout for vertical classical Chinese pages.
+// Geometry is decided here; the language model only ever sees the resulting
+// roles (main text, interlinear note, 版心), never raw coordinates.
+
+export const LAYOUT_VERSION = "layout-lines-v1";
+
+const CJK = /[\p{Script=Han}]/u;
+const BANXIN_EDGE_RATIO = 0.05;
+const NOISE_CONFIDENCE = 0.3;
+
+function median(values) {
+  const ordered = values.filter(Number.isFinite).sort((a, b) => a - b);
+  if (!ordered.length) return 0;
+  const middle = Math.floor(ordered.length / 2);
+  return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
+}
+
+function round2(value) {
+  return Math.round(value * 100) / 100;
+}
+
+function regionText(region) {
+  return String(region.edited_text ?? region.raw_text ?? region.text ?? "").trim();
+}
+
+function geometry(region, index) {
+  const [x = 0, y = 0, w = 0, h = 0] = Array.isArray(region.bbox) ? region.bbox.map(Number) : [];
+  const confidence = Number(region.confidence);
+  return {
+    region, index, x, y, w, h, cx: x + w / 2,
+    text: regionText(region),
+    conf: Number.isFinite(confidence) && confidence > 0 ? round2(confidence) : null
+  };
+}
+
+function isNoise(item) {
+  const han = [...item.text].filter(char => CJK.test(char)).length;
+  if (!item.text) return true;
+  if (han === 0 && item.text.length <= 2) return true;
+  return item.conf !== null && item.conf < NOISE_CONFIDENCE && item.text.length <= 2;
+}
+
+function isBanxin(item, pageWidth) {
+  if (!pageWidth) return false;
+  return item.cx < pageWidth * BANXIN_EDGE_RATIO || item.cx > pageWidth * (1 - BANXIN_EDGE_RATIO);
+}
+
+// One-dimensional two-means split (Otsu on widths). Returns the threshold
+// between the narrow and wide groups and the two group means.
+export function splitWidths(widths) {
+  const ordered = widths.filter(value => Number.isFinite(value) && value > 0).sort((a, b) => a - b);
+  if (ordered.length < 2) return null;
+  let best = null;
+  for (let cut = 1; cut < ordered.length; cut += 1) {
+    const low = ordered.slice(0, cut);
+    const high = ordered.slice(cut);
+    const mean = values => values.reduce((sum, value) => sum + value, 0) / values.length;
+    const lowMean = mean(low);
+    const highMean = mean(high);
+    const spread = low.reduce((sum, value) => sum + (value - lowMean) ** 2, 0) +
+      high.reduce((sum, value) => sum + (value - highMean) ** 2, 0);
+    if (!best || spread < best.spread) {
+      best = { spread, threshold: (ordered[cut - 1] + ordered[cut]) / 2, small_mean: lowMean, large_mean: highMean };
+    }
+  }
+  return best;
+}
+
+export function classifySizes(items, options = {}) {
+  const split = splitWidths(items.map(item => item.w));
+  const sizes = new Map();
+  if (!split) {
+    for (const item of items) sizes.set(item, "large");
+    return { threshold: null, main_width: items[0]?.w || 0, uncertain: true, sizes };
+  }
+  for (const item of items) sizes.set(item, item.w >= split.threshold ? "large" : "small");
+  return { threshold: round2(split.threshold), main_width: split.large_mean, note_width: split.small_mean, uncertain: false, sizes };
+}
+
+function buildGrid(items, sizes, mainWidth) {
+  const centers = [];
+  for (const item of [...items].filter(item => sizes.get(item) === "large").sort((a, b) => b.cx - a.cx)) {
+    const near = centers.find(center => Math.abs(center.cx - item.cx) <= mainWidth * 0.5);
+    if (near) { near.sum += item.cx; near.count += 1; near.cx = near.sum / near.count; }
+    else centers.push({ cx: item.cx, sum: item.cx, count: 1 });
+  }
+  let grid = centers.map(center => center.cx).sort((a, b) => b - a);
+  const diffs = grid.slice(1).map((cx, index) => grid[index] - cx);
+  const smallest = Math.min(...diffs);
+  const pitch = diffs.length ? median(diffs.filter(diff => diff < smallest * 1.5)) : mainWidth * 1.1;
+  const filled = [];
+  for (let index = 0; index < grid.length; index += 1) {
+    filled.push(grid[index]);
+    if (index + 1 < grid.length) {
+      const gap = grid[index] - grid[index + 1];
+      const steps = Math.round(gap / pitch);
+      for (let step = 1; step < steps; step += 1) filled.push(grid[index] - gap * step / steps);
+    }
+  }
+  grid = filled;
+  const reach = pitch * 0.6;
+  for (let guard = 0; guard < 40 && items.length; guard += 1) {
+    const stray = items.find(item => !grid.some(cx => Math.abs(cx - item.cx) <= reach));
+    if (!stray) break;
+    if (!grid.length) { grid.push(stray.cx); continue; }
+    if (stray.cx > grid[0]) grid.unshift(grid[0] + pitch);
+    else if (stray.cx < grid.at(-1)) grid.push(grid.at(-1) - pitch);
+    else { grid.push(stray.cx); grid.sort((a, b) => b - a); }
+  }
+  return { grid, pitch };
+}
+
+function nearestColumn(grid, cx) {
+  let best = -1;
+  for (let index = 0; index < grid.length; index += 1) {
+    if (best < 0 || Math.abs(grid[index] - cx) < Math.abs(grid[best] - cx)) best = index;
+  }
+  return best;
+}
+
+function verticalOverlap(a, b) {
+  const overlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return overlap / Math.max(1, Math.min(a.h, b.h));
+}
+
+// Orders the items of one column top to bottom; items that sit side by side
+// (double-line notes) are read right column first.
+export function orderColumn(columnItems) {
+  const sorted = [...columnItems].sort((a, b) => a.y - b.y || b.cx - a.cx);
+  const bands = [];
+  for (const item of sorted) {
+    const band = bands.find(candidate => candidate.items.some(other => verticalOverlap(other, item) >= 0.5));
+    if (band) band.items.push(item);
+    else bands.push({ y: item.y, items: [item] });
+  }
+  return bands.sort((a, b) => a.y - b.y).map(band => band.items.sort((a, b) => b.cx - a.cx));
+}
+
+function pad(number) {
+  return String(number).padStart(3, "0");
+}
+
+export function buildPageLayout(page, options = {}) {
+  const pageNumber = Number(page?.page_number) || 0;
+  const pageWidth = Number(page?.width) || 0;
+  const items = (Array.isArray(page?.regions) ? page.regions : []).map(geometry);
+  const zones = new Map();
+  for (const item of items) {
+    if (isNoise(item)) zones.set(item, "NoiseZone");
+    else if (isBanxin(item, pageWidth)) zones.set(item, "BanxinZone");
+  }
+  const textItems = items.filter(item => !zones.has(item));
+  const sizing = classifySizes(textItems, options);
+  const { grid, pitch } = buildGrid(textItems, sizing.sizes, sizing.main_width || 100);
+  const columnIndex = new Map(textItems.map(item => [item, nearestColumn(grid, item.cx)]));
+  const occupied = [...new Set(columnIndex.values())].filter(index => index >= 0).sort((a, b) => a - b);
+  const colNumber = new Map(occupied.map((gridIndex, rank) => [gridIndex, rank + 1]));
+  for (const item of textItems) {
+    zones.set(item, sizing.sizes.get(item) === "small" ? "InterlinearNoteZone" : "MainZone");
+  }
+
+  const lineFor = new Map();
+  const lines = items.map(item => {
+    const line = {
+      line_id: `p${pad(pageNumber)}:${item.region.id ?? `r${item.index}`}`,
+      source_region_id: item.region.id ?? null,
+      bbox: [item.x, item.y, item.w, item.h],
+      col: columnIndex.has(item) ? colNumber.get(columnIndex.get(item)) ?? null : null,
+      size: sizing.sizes.get(item) ?? null,
+      zone: zones.get(item),
+      text: item.text,
+      conf: item.conf
+    };
+    lineFor.set(item, line);
+    return line;
+  });
+
+  const readingOrder = [];
+  for (const gridIndex of occupied) {
+    const columnItems = textItems.filter(item => columnIndex.get(item) === gridIndex);
+    for (const band of orderColumn(columnItems)) {
+      for (const item of band) readingOrder.push(lineFor.get(item).line_id);
+    }
+  }
+
+  return {
+    layout_version: LAYOUT_VERSION,
+    page_number: pageNumber,
+    width: pageWidth,
+    height: Number(page?.height) || 0,
+    size_threshold: sizing.threshold,
+    size_uncertain: sizing.uncertain,
+    main_width: round2(sizing.main_width || 0),
+    column_pitch: round2(pitch || 0),
+    lines,
+    reading_order: readingOrder
+  };
+}
