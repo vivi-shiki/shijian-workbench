@@ -48,10 +48,20 @@ export function poemParagraphs(lines, form) {
   return paragraphs;
 }
 
-export function annotatedTextSegments(text, notes, field, line = null) {
+// Where a note mark is shown. "page" (default) is faithful to the original
+// layout: the mark sits where the 夹注 is printed (layout_position). "glossed"
+// is the optional reading aid that moves it after the annotated word.
+export const NOTE_PLACEMENTS = Object.freeze(["page", "glossed"]);
+
+export function notePlacementPosition(note, placement = "page") {
+  if (placement === "page" && note?.layout_position) return note.layout_position;
+  return note?.position;
+}
+
+export function annotatedTextSegments(text, notes, field, line = null, placement = "page") {
   const characters = [...String(text || "")];
   const callouts = (Array.isArray(notes) ? notes : []).flatMap((note, index) => {
-    const position = note?.position;
+    const position = notePlacementPosition(note, placement);
     if (position?.field !== field || (field === "lines" && position.line !== line)) return [];
     const offset = Number(position.offset);
     return Number.isInteger(offset) && offset >= 0 && offset <= characters.length
