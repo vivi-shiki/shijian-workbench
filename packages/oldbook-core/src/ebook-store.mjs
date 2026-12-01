@@ -47,8 +47,35 @@ function now() {
   return new Date().toISOString();
 }
 
-export function warningOnlyGenerationPolicy() {
-  return { validation_mode: "warnings", max_attempts: 1 };
+export function warningOnlyGenerationPolicy(env = process.env) {
+  const requested = Number(env?.SILICONFLOW_MAX_ATTEMPTS);
+  const maxAttempts = Number.isInteger(requested) && requested >= 1 ? Math.min(3, requested) : 2;
+  return { validation_mode: "warnings", max_attempts: maxAttempts };
+}
+
+export const RETRYABLE_DIAGNOSTIC_CODES = Object.freeze([
+  "regulated_verse_line_width", "regulated_verse_line_count", "missing_line_punctuation",
+  "title_matches_first_line", "duplicate_line", "continuation_overlap", "context_leak", "invalid_candidate"
+]);
+
+export function retryableDiagnostics(warnings) {
+  return (Array.isArray(warnings) ? warnings : [])
+    .filter(item => item && RETRYABLE_DIAGNOSTIC_CODES.includes(item.code));
+}
+
+export function buildRetryMessages(baseMessages, previousContent, diagnostics) {
+  return [
+    ...baseMessages,
+    { role: "assistant", content: String(previousContent ?? "") },
+    { role: "user", content: buildClassicRetryPrompt(diagnostics) }
+  ];
+}
+
+export function pickBetterAttempt(current, candidate) {
+  if (!current) return candidate;
+  if (!candidate) return current;
+  const score = attempt => retryableDiagnostics(attempt.validation?.warnings).length;
+  return score(candidate) < score(current) ? candidate : current;
 }
 
 function asText(value) {
@@ -1650,56 +1677,65 @@ export class EbookStore {
                 { manual_prompt: manualPrompt, current_entries: inheritedEntries.filter(entry =>
                   entry.source_pages.some(page => page >= pageStart && page <= pageEnd)) }) }
           ];
+          let best = null;
+          let messages = baseMessages;
           for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-          const messages = baseMessages;
-          const response = await siliconFlowRequest({
-            apiKey: process.env.SILICONFLOW_API_KEY,
-            baseUrl: config.base_url,
-            model,
-            maxTokens: siliconFlowGenerationConfig().max_tokens,
-            messages
-          });
-          let parsed;
-          let validation;
-          try {
-            parsed = parseModelJson(response.content);
-          } catch (error) {
-            if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
-            validation = { ok: false, mode: "parse", warnings: error.diagnostics, entries: 0 };
+            const response = await siliconFlowRequest({
+              apiKey: process.env.SILICONFLOW_API_KEY,
+              baseUrl: config.base_url,
+              model,
+              maxTokens: siliconFlowGenerationConfig().max_tokens,
+              messages
+            });
+            let parsed;
+            let validation;
+            try {
+              parsed = parseModelJson(response.content);
+            } catch (error) {
+              if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
+              validation = { ok: false, mode: "parse", warnings: error.diagnostics, entries: 0 };
+              if (runRecord) {
+                await this.history.recordRunStep(id, runRecord.id, {
+                  kind: "structure-chunk", start_page: pageStart, end_page: pageEnd, attempt,
+                  request: { model, messages }, response: { content: response.content, parsed: null, usage: response.usage },
+                  validation
+                });
+              }
+              if (attempt < maxAttempts) {
+                messages = buildRetryMessages(baseMessages, response.content, error.diagnostics);
+                continue;
+              }
+              if (best) break;
+              throw error;
+            }
+            try {
+              if (classic) {
+                trimClassicContextOutput(parsed, bundles, pageStart, pageEnd, document);
+                attachPageEvidenceRefs(parsed, bundles);
+              }
+              validation = (classic ? validateClassicChunk : validateGeneratedChunk)(document, parsed, {
+                pageStart, pageEnd, pageBundles: bundles, openEntryIds
+              });
+            } catch (error) {
+              if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
+              validation = { ok: true, mode: "warnings", bypassed: true, warnings: error.diagnostics,
+                entries: Array.isArray(parsed.entries) ? parsed.entries.length : 0 };
+            }
             if (runRecord) {
               await this.history.recordRunStep(id, runRecord.id, {
                 kind: "structure-chunk", start_page: pageStart, end_page: pageEnd, attempt,
-                request: { model, messages }, response: { content: response.content, parsed: null, usage: response.usage },
+                request: { model, messages }, response: { content: response.content, parsed, usage: response.usage },
                 validation
               });
             }
-            throw error;
+            best = pickBetterAttempt(best, { attempt, parsed, response, validation });
+            const retryable = retryableDiagnostics(validation.warnings);
+            if (!retryable.length || attempt >= maxAttempts) break;
+            messages = buildRetryMessages(baseMessages, response.content, retryable);
           }
-          try {
-            if (classic) {
-              trimClassicContextOutput(parsed, bundles, pageStart, pageEnd, document);
-              attachPageEvidenceRefs(parsed, bundles);
-            }
-            validation = (classic ? validateClassicChunk : validateGeneratedChunk)(document, parsed, {
-              pageStart, pageEnd, pageBundles: bundles, openEntryIds
-            });
-          } catch (error) {
-            if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
-            validation = { ok: true, mode: "warnings", bypassed: true, warnings: error.diagnostics,
-              entries: Array.isArray(parsed.entries) ? parsed.entries.length : 0 };
-          }
-          if (runRecord) {
-            await this.history.recordRunStep(id, runRecord.id, {
-              kind: "structure-chunk", start_page: pageStart, end_page: pageEnd, attempt,
-              request: { model, messages }, response: { content: response.content, parsed, usage: response.usage },
-              validation
-            });
-          }
-          accepted = parsed;
-          acceptedResponse = response;
-          acceptedValidation = validation;
-          break;
-        }
+          accepted = best.parsed;
+          acceptedResponse = best.response;
+          acceptedValidation = { ...best.validation, selected_attempt: best.attempt };
         }
         if (!accepted) {
           if (pipeline === TRI_PASS_PIPELINE || pipeline === CLASSIC_POETRY_PIPELINE) throw lastError;
