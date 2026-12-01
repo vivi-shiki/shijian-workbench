@@ -43,7 +43,7 @@ test("dual position: layout_position survives merging and is shifted on continua
 });
 
 test("dual position: the lines-mode rule asks the model for the glossed word, not the page position", () => {
-  const rules = ebookPromptRules("[21]", { layout_mode: "lines" }).join("\n");
+  const rules = ebookPromptRules("[21]", { layout_mode: "lines", glossed_notes: true }).join("\n");
   assert.match(rules, /layout_position/);
   assert.match(rules, /被注/);
 });

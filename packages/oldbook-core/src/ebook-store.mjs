@@ -897,7 +897,7 @@ export function vetoNoteTextInLines(payload, warnings) {
   return { payload: output, warnings: removed };
 }
 
-const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
+const LAYOUT_LINES_GLOSSED_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
 
 function baseRuleTexts() {
   return [
@@ -929,10 +929,19 @@ function batchRuleTexts(allowedPages) {
   ];
 }
 
+// Default (Vivi, 2026-12-02): the modern layout keeps each note where it is
+// printed, so the program places every mark and the model does not judge it.
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注一律由程序按纸面位置挂注码，你不必输出 position，也不必判断注文所注的词语，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。";
+
+// Optional reading aid: attach notes after the glossed word instead.
+export function glossedNotesEnabled(env = process.env) {
+  return ["1", "true", "yes", "on"].includes(String(env?.OLDBOOK_GLOSSED_NOTES ?? "").toLowerCase());
+}
+
 export function ebookPromptRules(allowedPages, options = {}) {
   return numberRules([
     ...baseRuleTexts(),
-    ...(options.layout_mode === "lines" ? [LAYOUT_LINES_RULE] : []),
+    ...(options.layout_mode === "lines" ? [options.glossed_notes ? LAYOUT_LINES_GLOSSED_RULE : LAYOUT_LINES_RULE] : []),
     ...batchRuleTexts(allowedPages)
   ]);
 }
@@ -1897,7 +1906,7 @@ export class EbookStore {
           chunk_size: chunkSize, context_overlap: DEFAULT_CONTEXT_OVERLAP,
           adaptive_single_page_fallback: pipeline !== CLASSIC_POETRY_PIPELINE, pipeline,
           validation_mode: validationMode, max_attempts: maxAttempts, layout_mode: layoutMode,
-          prompt_version: ebookPromptVersion({ layout_mode: layoutMode }), generation_config: siliconFlowGenerationConfig(),
+          prompt_version: ebookPromptVersion({ layout_mode: layoutMode, glossed_notes: glossedNotesEnabled() }), generation_config: siliconFlowGenerationConfig(),
           workflow_step_id: workflowStepId || null, manual_prompt: manualPrompt || null,
           base_candidate_run_id: baseCandidateRunId || null },
         input: { document: documentBeforeRun, learning_context: learningContext,
@@ -1922,7 +1931,7 @@ export class EbookStore {
         validation_mode: validationMode,
         max_attempts: maxAttempts,
         layout_mode: layoutMode,
-        prompt_version: ebookPromptVersion({ layout_mode: layoutMode }),
+        prompt_version: ebookPromptVersion({ layout_mode: layoutMode, glossed_notes: glossedNotesEnabled() }),
         completed_through: resumeAt - 1,
         chunks: resumeAt === start ? [] : (document.generation.chunks || []),
         open_entries: resumeAt === start ? [] : (document.generation.open_entries || []),
@@ -2054,7 +2063,7 @@ export class EbookStore {
             { role: "user", content: classic
               ? buildClassicPoetryPrompt(bundles, previousEntries, { manual_prompt: manualPrompt })
               : buildEbookPrompt(project.source?.book_title || project.title, bundles, previousEntries, learningContext,
-                { manual_prompt: manualPrompt, layout_mode: layoutMode, current_entries: inheritedEntries.filter(entry =>
+                { manual_prompt: manualPrompt, layout_mode: layoutMode, glossed_notes: glossedNotesEnabled(), current_entries: inheritedEntries.filter(entry =>
                   entry.source_pages.some(page => page >= pageStart && page <= pageEnd)) }) }
           ];
           let best = null;

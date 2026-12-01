@@ -51,7 +51,7 @@ test("candidate term reaches the model with the note, as a hint", () => {
   assert.equal(note.term, "楓橋");
   assert.equal(note.term_after, "p21:pp-ocrv6:m1");
   assert.equal(note.term_offset, 11);
-  assert.match(ebookPromptRules("[21]", { layout_mode: "lines" }).join("\n"), /term[^。]*候选/);
+  assert.match(ebookPromptRules("[21]", { layout_mode: "lines", glossed_notes: true }).join("\n"), /term[^。]*候选/);
 });
 
 test("an invalid model position falls back to the candidate term before the sentence end", () => {
@@ -81,5 +81,5 @@ test("一作 exception: an implicit variant note keeps its page position, which 
 });
 
 test("一作 exception is stated in the lines-mode rule", () => {
-  assert.match(ebookPromptRules("[21]", { layout_mode: "lines" }).join("\n"), /一作[^。]*单字|一作[^。]*一个字/);
+  assert.match(ebookPromptRules("[21]", { layout_mode: "lines", glossed_notes: true }).join("\n"), /一作[^。]*单字|一作[^。]*一个字/);
 });

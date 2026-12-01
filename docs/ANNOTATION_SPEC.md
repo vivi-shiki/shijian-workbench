@@ -111,9 +111,9 @@ Page、Region、Fragment、Work、Note、Issue、Case 和 Run 都必须有稳定
 
 两者格式相同：`{field: "lines", line: 从 1 开始的行号, offset: 该行第几个 Unicode 字符之后}`。例：两句诗印在同一列、夹注排在第二句之后、注文讲的是第一句的词语时，`layout_position` 指向第二句末，`position` 指向第一句中被注词语之后。
 
-前台显示注码一律使用 `position`：挂在被注词语之后；找不到具体被注词语时，挂在夹注纸面所跟那一句的句末（句末标点之前）。`layout_position` 只用于溯源和评测，不决定显示位置。
+前台显示默认忠于原书版面（2026-12-02 起）：注码挂在 `layout_position`，即夹注在纸面上印的位置，古代排版到现代排版只做转换、不挪注。没有 `layout_position` 的旧数据仍按 `position` 显示。“挂在被注词语之后”是可选的附加功能：显示时可切换为 `position`；生成时设 `OLDBOOK_GLOSSED_NOTES=1` 才让模型判断被注词语，默认关闭。
 
-有版面层时（lines 模式），诗句中夹注的 `position` 由程序写入：模型只给出被注词语原文 `anchor`，程序先在纸面所跟那一句里找，再往前、往后找；找不到就用程序候选词，再不行挂句末。模型给的字符序号不再使用。程序单独给出的位置另记为 `program_position`，作为评测基线。
+附加功能打开时（lines 模式且 `OLDBOOK_GLOSSED_NOTES=1`），诗句中夹注的 `position` 由程序写入：模型只给出被注词语原文 `anchor`，程序先在纸面所跟那一句里找，再往前、往后找；找不到就用程序候选词，再不行挂句末。模型给的字符序号不再使用。程序单独给出的位置另记为 `program_position`，作为评测基线。
 
 已冻结的数据集只有 `position`。补记 `layout_position` 或修正 `position` 时，应另建修订版数据集，原版本保持不变。
 
