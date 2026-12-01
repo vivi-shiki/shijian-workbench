@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   annotatedTextSegments,
+  notePlacementPosition,
   chineseNumber,
   circledNumber,
   displayedNoteText,
@@ -68,4 +69,25 @@ test("notes use literal circled-number characters and display terminal punctuati
 
 test("classical prose blank lines become semantic display paragraphs", () => {
   assert.deepEqual(proseParagraphs("第一段。\n\n第二段。\n\n\n第三段。"), ["第一段。", "第二段。", "第三段。"]);
+});
+
+// R5.1 (Vivi, 2026-12-02): the modern layout is faithful to the page by
+// default; attaching notes to the glossed word is an optional extra.
+const dualNotes = [{ text: "注", position: { field: "lines", line: 1, offset: 2 }, layout_position: { field: "lines", line: 2, offset: 4 } }];
+
+test("page placement: by default a note mark sits where the note is printed on the page", () => {
+  assert.deepEqual(annotatedTextSegments("甲乙丙丁", dualNotes, "lines", 1), [{ text: "甲乙丙丁" }]);
+  assert.deepEqual(annotatedTextSegments("戊己庚辛", dualNotes, "lines", 2), [{ text: "戊己庚辛" }, { noteNumber: 1 }]);
+});
+
+test("page placement: the glossed-word option moves the mark after the annotated word", () => {
+  assert.deepEqual(annotatedTextSegments("甲乙丙丁", dualNotes, "lines", 1, "glossed"), [{ text: "甲乙" }, { noteNumber: 1 }, { text: "丙丁" }]);
+  assert.deepEqual(annotatedTextSegments("戊己庚辛", dualNotes, "lines", 2, "glossed"), [{ text: "戊己庚辛" }]);
+});
+
+test("page placement: notes without a page position keep their recorded position", () => {
+  const note = { text: "注", position: { field: "title", offset: 1 } };
+  assert.deepEqual(notePlacementPosition(note), note.position);
+  assert.deepEqual(notePlacementPosition(note, "glossed"), note.position);
+  assert.deepEqual(notePlacementPosition(dualNotes[0]), dualNotes[0].layout_position);
 });
