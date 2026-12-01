@@ -9,7 +9,11 @@ export const MIN_COVERAGE = 0.6;
 // Library stamps and seals come out of OCR with low confidence; runs of 口 are
 // placeholders for unreadable characters. Neither is expected in the output.
 export const MIN_CONFIDENCE = 0.6;
-const isNoiseColumn = line => (Number.isFinite(line.conf) && line.conf < MIN_CONFIDENCE) || /口{3,}/u.test(line.text || "");
+// A column repaired from the second OCR (text_source "reference") is checked by
+// its repaired text; an unreadable one is reported separately.
+const isNoiseColumn = line => line.unreadable ||
+  (line.text_source !== "reference" && Number.isFinite(line.conf) && line.conf < MIN_CONFIDENCE) ||
+  /口{3,}/u.test(line.text || "");
 
 // Main-zone lines of a layout page, in reading order.
 export function layoutMainLines(layout) {
@@ -42,6 +46,21 @@ export function findMissingMainText({ pages, mainLinesByPage, outputText }) {
     if (missing.length) {
       diagnostics.push({ code: "main_text_missing", source_pages: [page], missing,
         message: `第 ${page} 页有 ${missing.length} 列大字正文没有出现在结果中：${missing.map(item => item.text).join(" / ")}` });
+    }
+  }
+  return diagnostics;
+}
+
+// Main-text columns neither OCR could read (see ocr-repair.mjs). They cannot be
+// checked against the output, so each page with one is reported for review.
+export function findUnreadableColumns({ pages, mainLinesByPage }) {
+  const diagnostics = [];
+  for (const page of pages) {
+    const lines = (mainLinesByPage.get(page) || []).filter(line => line.unreadable);
+    if (lines.length) {
+      diagnostics.push({ code: "ocr_unreadable_column", source_pages: [page],
+        columns: lines.map(line => ({ line_id: line.line_id, bbox: line.bbox, ocr_text: line.text })),
+        message: `第 ${page} 页有 ${lines.length} 列大字两套 OCR 都无法辨认，请对照原图补录` });
     }
   }
   return diagnostics;
