@@ -9,7 +9,8 @@ import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
 import { gateEntries, inverseScriptMap } from "./edit-gate.mjs";
-import { entryMainText, findMissingMainText, layoutMainLines } from "./completeness.mjs";
+import { entryMainText, findMissingMainText, findUnreadableColumns, layoutMainLines } from "./completeness.mjs";
+import { repairBookLayouts } from "./ocr-repair.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
 import {
   buildAnnotationReviewPrompt,
@@ -830,8 +831,21 @@ export function layoutPageEvidence(layout, page, resultId) {
         ...(note.continues_from_previous_page ? { continues_from_previous_page: true } : {}) });
       continue;
     }
-    if (inNote.has(lineId)) continue;
-    regions.push({ evidence_id: evidenceId(line), role: "main", text: line.text });
+    if (inNote.has(lineId)) {
+      for (const item of (layout.unplaced || []).filter(entry => entry.after_line_id === lineId)) {
+        regions.push({ evidence_id: `${evidenceId(line)}:unplaced`, role: "unplaced", text: item.text, after: evidenceId(line) });
+      }
+      continue;
+    }
+    if (line.unreadable) {
+      regions.push({ evidence_id: evidenceId(line), role: "unreadable", text: "" });
+    } else {
+      regions.push({ evidence_id: evidenceId(line), role: "main", text: line.text,
+        ...(line.text_source === "reference" ? { ocr_source: "reference" } : {}) });
+    }
+    for (const item of (layout.unplaced || []).filter(entry => entry.after_line_id === lineId)) {
+      regions.push({ evidence_id: `${evidenceId(line)}:unplaced`, role: "unplaced", text: item.text, after: evidenceId(line) });
+    }
   }
   for (const line of layout.lines) {
     if (line.zone === "BanxinZone" && line.text) regions.push({ evidence_id: evidenceId(line), role: "banxin", text: line.text });
@@ -968,10 +982,14 @@ export function glossedNotesEnabled(env = process.env) {
   return ["1", "true", "yes", "on"].includes(String(env?.OLDBOOK_GLOSSED_NOTES ?? "").toLowerCase());
 }
 
+// Columns the line-level OCR misread (a seal under the text) carry the second
+// OCR's reading; text only the second OCR saw arrives as role=unplaced.
+const LAYOUT_REPAIR_RULE = "带 ocr_source=reference 的 role=main 是行级 OCR 认错（常因馆藏印压字）后改用第二套 OCR 的读法，照常作为正文使用。role=unplaced 是只有第二套 OCR 读到、版面层没有定位的文字，紧跟在 after 所指区域之后：可能是漏检的正文短句，也可能是注文或刊记，依上下文和句式判断是否收入，不能确定时写入 issues。role=unreadable 是两套 OCR 都认不出的大字列，不得猜补，在 issues 中记录页码并提示人工补录。";
+
 export function ebookPromptRules(allowedPages, options = {}) {
   return numberRules([
     ...baseRuleTexts(options),
-    ...(options.layout_mode === "lines" ? [options.glossed_notes ? LAYOUT_LINES_GLOSSED_RULE : LAYOUT_LINES_RULE] : []),
+    ...(options.layout_mode === "lines" ? [options.glossed_notes ? LAYOUT_LINES_GLOSSED_RULE : LAYOUT_LINES_RULE, LAYOUT_REPAIR_RULE] : []),
     ...batchRuleTexts(allowedPages)
   ]);
 }
@@ -1973,8 +1991,15 @@ export class EbookStore {
       };
 
       const resultMaps = loaded.map(result => new Map(result.pages.map(page => [page.page_number, page])));
-      const layoutMaps = loaded.map(result => layoutMode === "lines" && isLineLevelResult(result)
-        ? new Map(buildBookLayout(result.pages).map(layout => [layout.page_number, layout]))
+      // Line-level layouts, with columns the line-level OCR misread (seal under
+      // the text) repaired from the other OCR result where there is one.
+      const referencePagesFor = index => {
+        const other = loaded.findIndex((result, at) => at !== index && !isLineLevelResult(result));
+        return other >= 0 ? resultMaps[other] : null;
+      };
+      const repairedBookLayout = index => repairBookLayouts(buildBookLayout(loaded[index].pages), referencePagesFor(index));
+      const layoutMaps = loaded.map((result, index) => layoutMode === "lines" && isLineLevelResult(result)
+        ? new Map(repairedBookLayout(index).map(layout => [layout.page_number, layout]))
         : null);
       const chunkEvidence = (index, pageNumber, resultId) => {
         const page = resultMaps[index].get(pageNumber) || { page_number: pageNumber, regions: [] };
@@ -2010,7 +2035,7 @@ export class EbookStore {
         scriptMap: gateScriptMap, mode: gateMode
       });
       // Main-text completeness uses the line-level OCR layout in every layout mode.
-      const completenessLayouts = new Map(buildBookLayout(loaded[primaryIndex].pages)
+      const completenessLayouts = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
         .map(layout => [layout.page_number, layoutMainLines(layout)]));
       const missingMainText = (parsed, pageStart, pageEnd) => findMissingMainText({
         pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
@@ -2156,7 +2181,9 @@ export class EbookStore {
                 if (layoutWarnings.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...layoutWarnings] };
               }
               if (!classic) {
-                const missing = missingMainText(parsed, pageStart, pageEnd);
+                const missing = [...missingMainText(parsed, pageStart, pageEnd), ...findUnreadableColumns({
+                  pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
+                  mainLinesByPage: completenessLayouts })];
                 if (missing.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...missing] };
               }
             } catch (error) {

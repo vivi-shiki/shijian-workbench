@@ -276,6 +276,25 @@ function pad(number) {
   return String(number).padStart(3, "0");
 }
 
+// The two halves of a double-line note are printed side by side with the same
+// top and height. When one half came out a little wider and landed on the
+// main side of the width split, a narrower-than-main block flush against a
+// small block of the same top and height is that note's other half.
+function pairNoteHalves(items, sizing) {
+  if (!sizing.main_width || !sizing.note_width) return;
+  const small = items.filter(item => sizing.sizes.get(item) === "small");
+  for (const item of items) {
+    if (sizing.sizes.get(item) !== "large" || item.w >= sizing.main_width * 0.92) continue;
+    const partner = small.find(other => {
+      const tall = Math.max(item.h, other.h);
+      const gap = Math.max(other.x - (item.x + item.w), item.x - (other.x + other.w));
+      return Math.abs(other.y - item.y) <= tall * 0.05 && Math.abs(other.h - item.h) <= tall * 0.15 &&
+        gap <= sizing.note_width * 0.5 && gap >= -Math.min(item.w, other.w) * 0.6;
+    });
+    if (partner) sizing.sizes.set(item, "small");
+  }
+}
+
 export function buildPageLayout(page, options = {}) {
   const pageNumber = Number(page?.page_number) || 0;
   const pageWidth = Number(page?.width) || 0;
@@ -287,6 +306,7 @@ export function buildPageLayout(page, options = {}) {
   }
   const textItems = items.filter(item => !zones.has(item));
   const sizing = classifySizes(textItems, options);
+  pairNoteHalves(textItems, sizing);
   const { grid, pitch } = buildGrid(textItems, sizing.sizes, sizing.main_width || 100);
   const columnIndex = new Map(textItems.map(item => [item, nearestColumn(grid, item.cx)]));
   const occupied = [...new Set(columnIndex.values())].filter(index => index >= 0).sort((a, b) => a - b);
