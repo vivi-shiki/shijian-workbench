@@ -42,3 +42,46 @@ test("eval: layout metrics need no model and report size accuracy and note ancho
   assert.equal(report.notes.matched, 1);
   assert.equal(report.notes.same_line, 1);
 });
+
+// R4.1: note positions are compared after aligning the candidate entry to the
+// gold entry, counting Han characters only, so an OCR error or a different
+// comma on the line no longer counts as a misplaced note.
+test("eval: aligned note agreement is perfect for the gold document itself", () => {
+  const report = evaluateCandidate(gold, gold);
+  assert.equal(report.note_lines.aligned_line, 1);
+  assert.equal(report.note_lines.aligned_position, 1);
+});
+
+test("eval: one wrong character on the line does not move the note off its line", () => {
+  const candidate = structuredClone(gold);
+  candidate.entries[0].lines[0] = "一二王四五六七，";
+  const report = evaluateCandidate(candidate, gold);
+  assert.equal(report.note_lines.exact_line, 0, "strict metric kept for reference");
+  assert.equal(report.note_lines.aligned_line, 1);
+  assert.equal(report.note_lines.aligned_position, 1);
+});
+
+test("eval: different punctuation before the anchor does not change the aligned position", () => {
+  const candidate = structuredClone(gold);
+  candidate.entries[0].lines[0] = "一二三，四五六七，";
+  candidate.entries[0].notes[0].position = { field: "lines", line: 1, offset: 8 };
+  const report = evaluateCandidate(candidate, gold);
+  assert.equal(report.note_lines.exact_position, 0);
+  assert.equal(report.note_lines.aligned_position, 1);
+});
+
+test("eval: a note on the right line but after the wrong word is a line hit and a position miss", () => {
+  const candidate = structuredClone(gold);
+  candidate.entries[0].notes[0].position = { field: "lines", line: 1, offset: 3 };
+  const report = evaluateCandidate(candidate, gold);
+  assert.equal(report.note_lines.aligned_line, 1);
+  assert.equal(report.note_lines.aligned_position, 0);
+});
+
+test("eval: a note on the wrong line is an aligned line miss", () => {
+  const candidate = structuredClone(gold);
+  candidate.entries[0].notes[0].position = { field: "lines", line: 2, offset: 4 };
+  const report = evaluateCandidate(candidate, gold);
+  assert.equal(report.note_lines.aligned_line, 0);
+  assert.equal(report.note_lines.aligned_position, 0);
+});
