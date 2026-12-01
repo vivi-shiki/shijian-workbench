@@ -59,3 +59,24 @@ test("dual position: evaluation scores the semantic and the page position separa
   assert.equal(report.layout_note_lines.exact_line, 1);
   assert.equal(report.layout_note_lines.gold, 1);
 });
+
+test("display rule: a note without a glossed word sits at the end of its sentence, before the punctuation", async () => {
+  const { sentenceEndOffset } = await import("../src/ebook-store.mjs");
+  assert.equal(sentenceEndOffset("三山新沐翠琉璃，"), 7);
+  assert.equal(sentenceEndOffset("夢裏，楓橋却向西。"), 8);
+  assert.equal(sentenceEndOffset("無標點"), 3);
+});
+
+test("display rule: a missing or invalid semantic position falls back to the end of the page line, not line 1", () => {
+  const document = emptyEbook({ id: "b", title: "B", results: [{ page_count: 30 }] });
+  const data = payload();
+  data.entries[0].notes[0].position = { field: "lines", line: 9, offset: 3 };
+  mergeGenerated(document, attachLayoutPositions(data, bundles), 21, 21);
+  assert.deepEqual(document.entries[0].notes[0].position, { field: "lines", line: 2, offset: 7 });
+});
+
+test("display rule: both rule sets tell the model to use the sentence end when no glossed word is found", () => {
+  for (const options of [{}, { layout_mode: "lines" }]) {
+    assert.match(ebookPromptRules("[21]", options).join("\n"), /找不到[^。]*被注词语[^。]*句末/);
+  }
+});
