@@ -36,7 +36,8 @@ function geometry(region, index) {
 function isNoise(item) {
   const han = [...item.text].filter(char => CJK.test(char)).length;
   if (!item.text) return true;
-  if (han === 0 && item.text.length <= 2) return true;
+  if (han === 0) return true;
+  if (han >= 2 && item.h > 0 && item.h < item.w * 0.8) return true; // horizontal stamp or watermark on a vertical page
   return item.conf !== null && item.conf < NOISE_CONFIDENCE && item.text.length <= 2;
 }
 
@@ -66,20 +67,48 @@ export function splitWidths(widths) {
   return best;
 }
 
+const MIN_SIZE_RATIO = 1.25;
+const MIXED_WIDTH_RATIO = 2.2;
+
+// Splits one page's text lines into large (main) and small (note) by width.
+// A page whose widths do not form two clearly separated groups is marked
+// uncertain; with a book-level reference its lines are matched to the nearer
+// reference width, otherwise their size stays null.
 export function classifySizes(items, options = {}) {
-  const split = splitWidths(items.map(item => item.w));
   const sizes = new Map();
-  if (!split) {
-    for (const item of items) sizes.set(item, "large");
-    return { threshold: null, main_width: items[0]?.w || 0, uncertain: true, sizes };
+  const typical = median(items.map(item => item.w));
+  if (options.blockLevel) {
+    for (const item of items) sizes.set(item, "mixed");
+    return { threshold: null, main_width: typical, note_width: null, uncertain: false, source: "block", sizes };
   }
-  for (const item of items) sizes.set(item, item.w >= split.threshold ? "large" : "small");
-  return { threshold: round2(split.threshold), main_width: split.large_mean, note_width: split.small_mean, uncertain: false, sizes };
+  const lineItems = [];
+  for (const item of items) {
+    if (typical && item.w > typical * MIXED_WIDTH_RATIO) sizes.set(item, "mixed");
+    else lineItems.push(item);
+  }
+  const split = splitWidths(lineItems.map(item => item.w));
+  if (split && split.large_mean / split.small_mean >= MIN_SIZE_RATIO) {
+    for (const item of lineItems) sizes.set(item, item.w >= split.threshold ? "large" : "small");
+    return { threshold: round2(split.threshold), main_width: split.large_mean, note_width: split.small_mean,
+      uncertain: false, source: "page", sizes };
+  }
+  const reference = options.reference;
+  if (reference?.main_width && reference?.note_width) {
+    const threshold = (reference.main_width + reference.note_width) / 2;
+    for (const item of lineItems) sizes.set(item, item.w >= threshold ? "large" : "small");
+    return { threshold: round2(threshold), main_width: reference.main_width, note_width: reference.note_width,
+      uncertain: true, source: "book", sizes };
+  }
+  for (const item of lineItems) sizes.set(item, null);
+  return { threshold: null, main_width: median(lineItems.map(item => item.w)) || typical, note_width: null,
+    uncertain: true, source: null, sizes };
 }
 
 function buildGrid(items, sizes, mainWidth) {
   const centers = [];
-  for (const item of [...items].filter(item => sizes.get(item) === "large").sort((a, b) => b.cx - a.cx)) {
+  const anchors = items.filter(item => sizes.get(item) === "large");
+  const gridItems = anchors.length ? anchors : items.filter(item => sizes.get(item) !== "small");
+  for (const item of [...gridItems].sort((a, b) => b.cx - a.cx)) {
     const near = centers.find(center => Math.abs(center.cx - item.cx) <= mainWidth * 0.5);
     if (near) { near.sum += item.cx; near.count += 1; near.cx = near.sum / near.count; }
     else centers.push({ cx: item.cx, sum: item.cx, count: 1 });
@@ -156,7 +185,8 @@ export function buildPageLayout(page, options = {}) {
   const occupied = [...new Set(columnIndex.values())].filter(index => index >= 0).sort((a, b) => a - b);
   const colNumber = new Map(occupied.map((gridIndex, rank) => [gridIndex, rank + 1]));
   for (const item of textItems) {
-    zones.set(item, sizing.sizes.get(item) === "small" ? "InterlinearNoteZone" : "MainZone");
+    const size = sizing.sizes.get(item);
+    zones.set(item, size === "small" ? "InterlinearNoteZone" : size === null ? "UnclassifiedZone" : "MainZone");
   }
 
   const lineFor = new Map();
@@ -190,9 +220,25 @@ export function buildPageLayout(page, options = {}) {
     height: Number(page?.height) || 0,
     size_threshold: sizing.threshold,
     size_uncertain: sizing.uncertain,
+    size_source: sizing.source,
+    note_width: sizing.note_width ? round2(sizing.note_width) : null,
     main_width: round2(sizing.main_width || 0),
     column_pitch: round2(pitch || 0),
     lines,
     reading_order: readingOrder
   };
+}
+
+// Lays out a run of pages; pages whose own widths are ambiguous borrow the
+// median main and note widths of the confidently split pages.
+export function buildBookLayout(pages, options = {}) {
+  const first = pages.map(page => buildPageLayout(page, options));
+  const confident = first.filter(layout => layout.size_source === "page");
+  const reference = confident.length ? {
+    main_width: median(confident.map(layout => layout.main_width)),
+    note_width: median(confident.map(layout => layout.note_width))
+  } : null;
+  return first.map((layout, index) => layout.size_uncertain && reference
+    ? buildPageLayout(pages[index], { ...options, reference })
+    : layout);
 }
