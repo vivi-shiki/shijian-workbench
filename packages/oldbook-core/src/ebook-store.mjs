@@ -221,6 +221,30 @@ function locateMarker(entry, marker) {
   return defaultNotePosition(entry);
 }
 
+// R5.5 (page-faithful default): the mark goes exactly where the book prints
+// the note, even inside a sentence. If only the printed line is known, it goes
+// to that sentence's end; if nothing is known, to the end of the poem.
+function poemEndPosition(entry) {
+  const lines = entry.lines || [];
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (asText(lines[index])) return { field: "lines", line: index + 1, offset: sentenceEndOffset(lines[index]) };
+  }
+  return defaultNotePosition(entry);
+}
+
+function pageFaithfulPosition(entry, note, layout, layoutFits, requested, marker) {
+  if (layoutFits) return layout;
+  if (layout?.field === "lines" && asText(entry.lines?.[layout.line - 1])) {
+    return { field: "lines", line: layout.line, offset: sentenceEndOffset(entry.lines[layout.line - 1]) };
+  }
+  if (requested && positionFitsEntry(requested, entry)) return requested;
+  if (marker && marker !== "題注") {
+    const found = locateMarker(entry, marker);
+    if (found && !(found.field === "lines" && found.line === 1 && found.offset === 0)) return found;
+  }
+  return poemEndPosition(entry);
+}
+
 function normalizeGeneratedNotes(value, entry) {
   return (Array.isArray(value) ? value : []).flatMap((note) => {
     if (typeof note === "string" && note.trim()) {
@@ -242,10 +266,12 @@ function normalizeGeneratedNotes(value, entry) {
     // word the model names, else its own candidate, else the sentence end. The
     // model's offsets are not used there, because models miscount characters.
     const marker = asText(note.marker) || asText(note.anchor);
-    const position = layoutFits && layout.field === "lines"
-      ? locateAnchorWord(entry, note.anchor, layout) || programPosition
-      : requested && positionFitsEntry(requested, entry) ? requested
-        : marker ? locateMarker(entry, marker) : programPosition || locateMarker(entry, marker);
+    const position = !glossedNotesEnabled()
+      ? pageFaithfulPosition(entry, note, layout, layoutFits, requested, marker)
+      : layoutFits && layout.field === "lines"
+        ? locateAnchorWord(entry, note.anchor, layout) || programPosition
+        : requested && positionFitsEntry(requested, entry) ? requested
+          : marker ? locateMarker(entry, marker) : programPosition || locateMarker(entry, marker);
     return position ? [{ position, text: asText(note.text), ...layoutPosition,
       ...(programPosition ? { program_position: programPosition } : {}) }] : [];
   });
@@ -899,7 +925,7 @@ export function vetoNoteTextInLines(payload, warnings) {
 
 const LAYOUT_LINES_GLOSSED_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
 
-const PAGE_NOTE_PLACEMENT = "诗句中的注码挂在夹注在原书上所在那一句的句末（句末标点之前），不插入句内，offset 取该句句末；同一句后的多条注按原书先后排列，不得合并。";
+const PAGE_NOTE_PLACEMENT = "注码的位置忠于原书：原书怎么插就怎么插，夹注印在句中就插在句中对应的字后，印在句末就挂句末，offset 取夹注在原书上紧跟的那个大字之后；认不出插在哪个字后时挂在所在那一句的句末（句末标点之前）；连所在句子也认不出时挂在诗末（最后一句句末）。同一处的多条注按原书先后排列，不得合并。";
 const GLOSSED_NOTE_PLACEMENT = "必须先从注文内容和原版位置找出被注的具体词语，再把 offset 设在该词语之后；找不到具体被注词语时才挂在该句句末（句末标点之前），不得为省事统一挂在诗句末尾，也不得把同句中所注词语不同的两条注文合并。";
 
 function baseRuleTexts(options = {}) {
@@ -935,7 +961,7 @@ function batchRuleTexts(allowedPages) {
 
 // Default (Vivi, 2026-12-02): the modern layout keeps each note where it is
 // printed, so the program places every mark and the model does not judge it.
-const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注一律由程序按纸面位置挂注码，你不必输出 position，也不必判断注文所注的词语，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。";
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注一律由程序按纸面位置挂注码（原书插在句中就插在句中，认不出挂句末，再认不出挂诗末），你不必输出 position，也不必判断注文所注的词语，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。";
 
 // Optional reading aid: attach notes after the glossed word instead.
 export function glossedNotesEnabled(env = process.env) {

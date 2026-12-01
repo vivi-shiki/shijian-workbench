@@ -58,21 +58,13 @@ export function notePlacementPosition(note, placement = "page") {
   return note?.position;
 }
 
-function sentenceEnd(characters) {
-  let end = characters.length;
-  while (end > 0 && /[\p{P}\s]/u.test(characters[end - 1])) end -= 1;
-  return end;
-}
-
 export function annotatedTextSegments(text, notes, field, line = null, placement = "page") {
   const characters = [...String(text || "")];
   const callouts = (Array.isArray(notes) ? notes : []).flatMap((note, index) => {
     const position = notePlacementPosition(note, placement);
     if (position?.field !== field || (field === "lines" && position.line !== line)) return [];
-    // Page placement never splits a sentence: a note printed inside the line
-    // goes to its end, before the closing punctuation.
-    const offset = placement === "page" && field === "lines" && note?.layout_position
-      ? sentenceEnd(characters) : Number(position.offset);
+    // Page placement is exact: a note printed inside a sentence stays there.
+    const offset = Number(position.offset);
     return Number.isInteger(offset) && offset >= 0 && offset <= characters.length
       ? [{ offset, number: index + 1 }]
       : [];
