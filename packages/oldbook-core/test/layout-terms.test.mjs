@@ -68,3 +68,18 @@ test("an invalid model position falls back to the candidate term before the sent
   assert.deepEqual(note.position, { field: "lines", line: 2, offset: 4 });
   assert.deepEqual(note.layout_position, { field: "lines", line: 2, offset: 7 });
 });
+
+test("一作 exception: an explicit variant note anchors on its lemma, even a single character", () => {
+  const layout = buildPageLayout(page(["“鴉”一作", "“鴨”"]));
+  assert.deepEqual(layout.notes[0].candidate_term, { line_id: "p021:m1", term: "鴉", offset: 6, basis: "variant" });
+});
+
+test("一作 exception: an implicit variant note keeps its page position, which follows the varied words", () => {
+  const layout = buildPageLayout(page(["一作", "西樓"]));
+  const [note] = layout.notes;
+  assert.deepEqual(note.candidate_term, { line_id: "p021:m1", term: null, offset: note.anchor_offset, basis: "variant" });
+});
+
+test("一作 exception is stated in the lines-mode rule", () => {
+  assert.match(ebookPromptRules("[21]", { layout_mode: "lines" }).join("\n"), /一作[^。]*单字|一作[^。]*一个字/);
+});
