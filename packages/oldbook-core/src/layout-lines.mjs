@@ -154,15 +154,58 @@ function verticalOverlap(a, b) {
 
 // Orders the items of one column top to bottom; items that sit side by side
 // (double-line notes) are read right column first.
-export function orderColumn(columnItems) {
+export function orderColumn(columnItems, sizeOf = () => null) {
   const sorted = [...columnItems].sort((a, b) => a.y - b.y || b.cx - a.cx);
   const bands = [];
   for (const item of sorted) {
-    const band = bands.find(candidate => candidate.items.some(other => verticalOverlap(other, item) >= 0.5));
+    const band = bands.find(candidate => candidate.items.some(other =>
+      sizeOf(other) === sizeOf(item) && verticalOverlap(other, item) >= 0.5));
     if (band) band.items.push(item);
     else bands.push({ y: item.y, items: [item] });
   }
   return bands.sort((a, b) => a.y - b.y).map(band => band.items.sort((a, b) => b.cx - a.cx));
+}
+
+// Characters of the anchor line that stand above the note, estimated from the
+// anchor's height per character. Notes that start in a later column follow
+// the whole anchor line.
+function anchorOffset(anchor, noteItem, noteLine, anchorLine) {
+  const length = [...anchor.text].length;
+  if (!length) return 0;
+  if (noteLine.col !== anchorLine.col) return length;
+  const perChar = anchor.h / length;
+  const raw = Math.round((noteItem.y - anchor.y) / Math.max(1, perChar));
+  return Math.max(0, Math.min(length, raw));
+}
+
+function groupNotes(sequence, pageNumber) {
+  const notes = [];
+  let anchor = null;
+  let open = null;
+  for (const { line, item } of sequence) {
+    if (line.zone === "InterlinearNoteZone") {
+      if (open) {
+        if (line.col !== open.cols.at(-1)) open.cols.push(line.col);
+        open.line_ids.push(line.line_id);
+        open.parts.push(line.text);
+        continue;
+      }
+      open = {
+        note_id: `p${pad(pageNumber)}:n${String(notes.length + 1).padStart(2, "0")}`,
+        line_ids: [line.line_id], parts: [line.text], cols: [line.col],
+        anchor_line_id: anchor ? anchor.line.line_id : null,
+        anchor_offset: anchor ? anchorOffset(anchor.item, item, line, anchor.line) : null,
+        continues_from_previous_page: !anchor
+      };
+      notes.push(open);
+      continue;
+    }
+    if (line.zone === "MainZone" || line.zone === "UnclassifiedZone") {
+      anchor = { line, item };
+      open = null;
+    }
+  }
+  return notes.map(({ parts, cols, ...note }) => ({ ...note, text: parts.join(""), cross_column: cols.length > 1 }));
 }
 
 function pad(number) {
@@ -208,10 +251,13 @@ export function buildPageLayout(page, options = {}) {
   const readingOrder = [];
   for (const gridIndex of occupied) {
     const columnItems = textItems.filter(item => columnIndex.get(item) === gridIndex);
-    for (const band of orderColumn(columnItems)) {
+    for (const band of orderColumn(columnItems, item => sizing.sizes.get(item))) {
       for (const item of band) readingOrder.push(lineFor.get(item).line_id);
     }
   }
+
+  const itemFor = new Map([...lineFor].map(([item, line]) => [line.line_id, item]));
+  const notes = groupNotes(readingOrder.map(id => ({ line: lines.find(line => line.line_id === id), item: itemFor.get(id) })), pageNumber);
 
   return {
     layout_version: LAYOUT_VERSION,
@@ -225,7 +271,8 @@ export function buildPageLayout(page, options = {}) {
     main_width: round2(sizing.main_width || 0),
     column_pitch: round2(pitch || 0),
     lines,
-    reading_order: readingOrder
+    reading_order: readingOrder,
+    notes
   };
 }
 
