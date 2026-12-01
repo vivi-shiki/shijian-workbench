@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { buildBookLayout } from "./layout-lines.mjs";
+import { bestSubstringMatch } from "./ocr-alignment.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -808,8 +809,18 @@ function hanOnly(value) {
   return [...String(value || "")].filter(char => /\p{Script=Han}/u.test(char)).join("");
 }
 
-// Deterministic check: a poem line whose characters only occur in a layout
-// note (never in main text) has been taken from the 夹注.
+// Deterministic check: a poem line that matches a layout note (role=note)
+// closely but no main-text column has been taken from the 夹注. Matching
+// allows one changed character in five, because the model may have
+// "corrected" the quotation; regions without a layout role (block OCR) are
+// not evidence either way.
+const NOTE_LINE_TOLERANCE = 0.2;
+
+function closeIn(text, regions) {
+  const limit = Math.floor(Array.from(text).length * NOTE_LINE_TOLERANCE);
+  return regions.some(region => region && bestSubstringMatch(text, region).distance <= limit);
+}
+
 export function checkLinesAgainstLayout(payload, pageBundles) {
   const textsByPage = new Map();
   for (const bundle of pageBundles || []) {
@@ -825,13 +836,13 @@ export function checkLinesAgainstLayout(payload, pageBundles) {
   const warnings = [];
   (Array.isArray(payload?.entries) ? payload.entries : []).forEach((entry, entryIndex) => {
     const pages = (entry?.source_pages || []).map(Number);
-    const main = pages.flatMap(page => textsByPage.get(page)?.main || []).join("|");
-    const note = pages.flatMap(page => textsByPage.get(page)?.note || []).join("|");
-    if (!note) return;
+    const main = pages.flatMap(page => textsByPage.get(page)?.main || []);
+    const note = pages.flatMap(page => textsByPage.get(page)?.note || []);
+    if (!note.length) return;
     const lines = [];
     (Array.isArray(entry?.lines) ? entry.lines : []).forEach((line, index) => {
       const text = hanOnly(line);
-      if (text.length >= 4 && note.includes(text) && !main.includes(text)) lines.push(index + 1);
+      if (text.length >= 4 && closeIn(text, note) && !closeIn(text, main)) lines.push(index + 1);
     });
     if (lines.length) {
       warnings.push({ code: "note_text_in_lines", entry_index: entryIndex, lines, source_pages: pages,
@@ -839,6 +850,43 @@ export function checkLinesAgainstLayout(payload, pageBundles) {
     }
   });
   return warnings;
+}
+
+// Veto gate after the last attempt: lines still flagged as note text are
+// taken out of lines. Later note positions move up; a note on a removed line
+// moves to the end of the line before it.
+export function vetoNoteTextInLines(payload, warnings) {
+  const flagged = (warnings || []).filter(item => item.code === "note_text_in_lines");
+  if (!flagged.length) return { payload, warnings: [] };
+  const output = structuredClone(payload);
+  const removed = [];
+  for (const warning of flagged) {
+    const entry = output.entries?.[warning.entry_index];
+    if (!entry || !Array.isArray(entry.lines)) continue;
+    const drop = new Set(warning.lines);
+    const kept = entry.lines.filter((_, index) => !drop.has(index + 1));
+    if (!kept.length) continue;
+    const newLine = line => line - warning.lines.filter(number => number < line).length;
+    const move = position => {
+      if (position?.field !== "lines") return position;
+      if (!drop.has(position.line)) return { ...position, line: newLine(position.line) };
+      const before = newLine(position.line) - 1;
+      return before >= 1 ? { field: "lines", line: before, offset: sentenceEndOffset(kept[before - 1]) }
+        : { field: "lines", line: 1, offset: 0 };
+    };
+    entry.notes = (entry.notes || []).map(note => {
+      if (!note || typeof note !== "object") return note;
+      const next = { ...note };
+      for (const key of ["position", "layout_position", "candidate_position", "program_position"]) {
+        if (next[key]) next[key] = move(next[key]);
+      }
+      return next;
+    });
+    entry.lines = kept;
+    removed.push({ code: "note_text_removed_from_lines", entry_index: warning.entry_index, lines: warning.lines,
+      source_pages: warning.source_pages, message: "重试后仍混入诗句的夹注文字已从 lines 移除，待人工复核" });
+  }
+  return { payload: output, warnings: removed };
 }
 
 const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
@@ -2011,6 +2059,14 @@ export class EbookStore {
           accepted = best.parsed;
           acceptedResponse = best.response;
           acceptedValidation = { ...best.validation, selected_attempt: best.attempt };
+          if (layoutMode === "lines") {
+            const vetoed = vetoNoteTextInLines(accepted, checkLinesAgainstLayout(accepted, bundles));
+            if (vetoed.warnings.length) {
+              accepted = vetoed.payload;
+              acceptedValidation = { ...acceptedValidation,
+                warnings: [...(acceptedValidation.warnings || []), ...vetoed.warnings] };
+            }
+          }
         }
         if (!accepted) {
           if (pipeline === TRI_PASS_PIPELINE || pipeline === CLASSIC_POETRY_PIPELINE) throw lastError;

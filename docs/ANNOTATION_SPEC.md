@@ -113,6 +113,8 @@ Page、Region、Fragment、Work、Note、Issue、Case 和 Run 都必须有稳定
 
 前台显示注码一律使用 `position`：挂在被注词语之后；找不到具体被注词语时，挂在夹注纸面所跟那一句的句末（句末标点之前）。`layout_position` 只用于溯源和评测，不决定显示位置。
 
+有版面层时（lines 模式），诗句中夹注的 `position` 由程序写入：模型只给出被注词语原文 `anchor`，程序先在纸面所跟那一句里找，再往前、往后找；找不到就用程序候选词，再不行挂句末。模型给的字符序号不再使用。程序单独给出的位置另记为 `program_position`，作为评测基线。
+
 已冻结的数据集只有 `position`。补记 `layout_position` 或修正 `position` 时，应另建修订版数据集，原版本保持不变。
 
 ## 6. 原始证据制作
