@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { buildBookLayout } from "./layout-lines.mjs";
+import { bestSubstringMatch } from "./ocr-alignment.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -5,6 +8,8 @@ import { atomicJson, safeId } from "./project-store.mjs";
 import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
+import { gateEntries, inverseScriptMap } from "./edit-gate.mjs";
+import { entryMainText, findMissingMainText, layoutMainLines } from "./completeness.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
 import {
   buildAnnotationReviewPrompt,
@@ -47,8 +52,37 @@ function now() {
   return new Date().toISOString();
 }
 
-export function warningOnlyGenerationPolicy() {
-  return { validation_mode: "warnings", max_attempts: 1 };
+export function warningOnlyGenerationPolicy(env = process.env) {
+  const requested = Number(env?.SILICONFLOW_MAX_ATTEMPTS);
+  const maxAttempts = Number.isInteger(requested) && requested >= 1 ? Math.min(3, requested) : 2;
+  return { validation_mode: "warnings", max_attempts: maxAttempts };
+}
+
+export const RETRYABLE_DIAGNOSTIC_CODES = Object.freeze([
+  "regulated_verse_line_width", "regulated_verse_line_count", "missing_line_punctuation",
+  "title_matches_first_line", "duplicate_line", "continuation_overlap", "context_leak", "invalid_candidate",
+  "note_text_in_lines", "main_text_missing"
+]);
+
+export function retryableDiagnostics(warnings) {
+  return (Array.isArray(warnings) ? warnings : [])
+    .filter(item => item && RETRYABLE_DIAGNOSTIC_CODES.includes(item.code));
+}
+
+export function buildRetryMessages(baseMessages, previousContent, diagnostics) {
+  return [
+    ...baseMessages,
+    { role: "assistant", content: String(previousContent ?? "") },
+    { role: "user", content: buildClassicRetryPrompt(diagnostics) }
+  ];
+}
+
+export function pickBetterAttempt(current, candidate) {
+  if (!current) return candidate;
+  if (!candidate) return current;
+  const score = attempt => retryableDiagnostics(attempt.validation?.warnings)
+    .reduce((sum, item) => sum + (item.code === "main_text_missing" ? (item.missing?.length || 1) : 1), 0);
+  return score(candidate) < score(current) ? candidate : current;
 }
 
 function asText(value) {
@@ -123,6 +157,48 @@ function codePointEnd(source, marker) {
   return null;
 }
 
+// Offset just before the sentence's trailing punctuation: where a note mark
+// goes when no glossed word can be found.
+export function sentenceEndOffset(line) {
+  const chars = Array.from(String(line ?? ""));
+  let end = chars.length;
+  while (end > 0 && /[\p{P}\s]/u.test(chars[end - 1])) end -= 1;
+  return end;
+}
+
+function codePointEnds(source, word) {
+  const text = [...source];
+  const chars = [...word];
+  const ends = [];
+  for (let start = 0; start + chars.length <= text.length; start += 1) {
+    if (chars.every((character, index) => character === text[start + index])) ends.push(start + chars.length);
+  }
+  return ends;
+}
+
+// The glossed word the model names, searched in the line the note sits after
+// first (the occurrence nearest before the note), then in earlier lines
+// (nearest first), then in later ones.
+function locateAnchorWord(entry, anchor, layout) {
+  const word = asText(anchor).replace(/[\p{P}\s]/gu, "");
+  const lines = entry.lines || [];
+  if (!word || !lines.length) return null;
+  const own = codePointEnds(asText(lines[layout.line - 1]), word);
+  if (own.length) {
+    const before = own.filter(end => end <= layout.offset);
+    return { field: "lines", line: layout.line, offset: before.length ? before[before.length - 1] : own[0] };
+  }
+  for (let index = layout.line - 2; index >= 0; index -= 1) {
+    const ends = codePointEnds(asText(lines[index]), word);
+    if (ends.length) return { field: "lines", line: index + 1, offset: ends[ends.length - 1] };
+  }
+  for (let index = layout.line; index < lines.length; index += 1) {
+    const ends = codePointEnds(asText(lines[index]), word);
+    if (ends.length) return { field: "lines", line: index + 1, offset: ends[0] };
+  }
+  return null;
+}
+
 function defaultNotePosition(entry) {
   if (asText(entry.title)) return { field: "title", offset: [...asText(entry.title)].length };
   if (asText(entry.series?.title)) return { field: "series", offset: [...asText(entry.series.title)].length };
@@ -153,8 +229,25 @@ function normalizeGeneratedNotes(value, entry) {
     }
     if (!note || typeof note !== "object" || !asText(note.text)) return [];
     const requested = normalizeNotePosition(note.position);
-    const position = requested && positionFitsEntry(requested, entry) ? requested : locateMarker(entry, note.marker);
-    return position ? [{ position, text: asText(note.text) }] : [];
+    const layout = normalizeNotePosition(note.layout_position);
+    const layoutFits = layout && positionFitsEntry(layout, entry);
+    const layoutPosition = layoutFits ? { layout_position: layout } : {};
+    const sentenceEnd = layoutFits && layout.field === "lines"
+      ? { field: "lines", line: layout.line, offset: sentenceEndOffset(entry.lines[layout.line - 1]) }
+      : null;
+    const candidate = normalizeNotePosition(note.candidate_position);
+    const candidateFits = candidate && positionFitsEntry(candidate, entry) ? candidate : null;
+    const programPosition = candidateFits || sentenceEnd;
+    // With a page position (lines mode) the program places the mark: after the
+    // word the model names, else its own candidate, else the sentence end. The
+    // model's offsets are not used there, because models miscount characters.
+    const marker = asText(note.marker) || asText(note.anchor);
+    const position = layoutFits && layout.field === "lines"
+      ? locateAnchorWord(entry, note.anchor, layout) || programPosition
+      : requested && positionFitsEntry(requested, entry) ? requested
+        : marker ? locateMarker(entry, marker) : programPosition || locateMarker(entry, marker);
+    return position ? [{ position, text: asText(note.text), ...layoutPosition,
+      ...(programPosition ? { program_position: programPosition } : {}) }] : [];
   });
 }
 
@@ -331,15 +424,20 @@ export function mergeGenerated(document, payload, pageStart, pageEnd, options = 
     if (target) {
       targetId = target.id;
       const lineOffset = target.lines.length;
-      const continuationNotes = normalized.notes.map(note => note.position.field === "lines"
-        ? { ...note, position: { ...note.position, line: note.position.line + lineOffset } }
-        : note);
+      const shiftLine = position => position?.field === "lines" ? { ...position, line: position.line + lineOffset } : position;
+      const continuationNotes = normalized.notes.map(note => ({
+        ...note, position: shiftLine(note.position),
+        ...(note.layout_position ? { layout_position: shiftLine(note.layout_position) } : {}),
+        ...(note.program_position ? { program_position: shiftLine(note.program_position) } : {})
+      }));
       const combinedEntry = { ...normalized, lines: [...target.lines, ...normalized.lines] };
       const absoluteContinuationNotes = (Array.isArray(raw.notes) ? raw.notes : []).flatMap(note => {
         const position = normalizeNotePosition(note?.position);
         if (!position || position.field !== "lines" || position.line <= normalized.lines.length ||
             !positionFitsEntry(position, combinedEntry) || !asText(note?.text)) return [];
-        return [{ position, text: asText(note.text) }];
+        const layout = normalizeNotePosition(note?.layout_position);
+        return [{ position, text: asText(note.text),
+          ...(layout && positionFitsEntry(layout, combinedEntry) ? { layout_position: layout } : {}) }];
       });
       target.lines = [...target.lines, ...normalized.lines];
       target.prose = [target.prose, normalized.prose].filter(Boolean).join("\n");
@@ -583,18 +681,265 @@ function pageEvidence(page, resultId) {
   };
 }
 
-export function buildEbookRules() {
+function hanChars(value) {
+  return Array.from(String(value ?? "")).filter(char => /\p{Script=Han}/u.test(char));
+}
+
+function hanOverlap(a, b) {
+  const left = hanChars(a);
+  const right = hanChars(b);
+  if (!left.length || !right.length) return 0;
+  let previous = new Array(right.length + 1).fill(0);
+  for (const char of left) {
+    const current = [0];
+    for (let j = 1; j <= right.length; j += 1) current[j] = char === right[j - 1] ? previous[j - 1] + 1 : Math.max(previous[j], current[j - 1]);
+    previous = current;
+  }
+  return previous[right.length] / Math.max(left.length, right.length);
+}
+
+// Maps "character offset inside a main-text evidence region" to a
+// {line, offset} position inside the entry's punctuated lines.
+function locateInLines(lines, lineHan, joined, mainText, offset) {
+  const mainHan = hanChars(mainText).join("");
+  const start = mainHan ? joined.indexOf(mainHan) : -1;
+  if (start < 0) return null;
+  const target = start + hanChars(Array.from(String(mainText)).slice(0, Number(offset) || 0).join("")).length;
+  let consumed = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (target > consumed + lineHan[index].length) { consumed += lineHan[index].length; continue; }
+    const wanted = target - consumed;
+    const chars = Array.from(lines[index]);
+    let seen = 0;
+    let position = 0;
+    while (seen < wanted && position < chars.length) {
+      if (/\p{Script=Han}/u.test(chars[position])) seen += 1;
+      position += 1;
+    }
+    return { field: "lines", line: index + 1, offset: position };
+  }
+  return null;
+}
+
+// Records where each note physically sits on the page (layout_position),
+// next to the model's semantic position. The page position comes from the
+// layout layer: the main text the note follows plus the characters before it.
+export function attachLayoutPositions(payload, pageBundles) {
+  const output = structuredClone(payload || {});
+  const mains = new Map();
+  const notes = [];
+  for (const bundle of pageBundles || []) {
+    for (const result of bundle.results || []) {
+      for (const region of result.regions || []) {
+        if (region.role === "main") mains.set(region.evidence_id, region.text);
+        if (region.role === "note" && region.after) notes.push({ ...region, page_number: bundle.page_number });
+      }
+    }
+  }
+  for (const entry of Array.isArray(output.entries) ? output.entries : []) {
+    const lines = Array.isArray(entry?.lines) ? entry.lines : [];
+    if (!lines.length || !Array.isArray(entry.notes)) continue;
+    const lineHan = lines.map(line => hanChars(line).join(""));
+    const joined = lineHan.join("");
+    const pages = new Set((entry.source_pages || []).map(Number));
+    for (const note of entry.notes) {
+      if (!note || typeof note !== "object") continue;
+      let best = null;
+      let bestScore = 0;
+      for (const candidate of notes) {
+        if (pages.size && !pages.has(candidate.page_number)) continue;
+        const score = hanOverlap(note.text, candidate.text);
+        if (score > bestScore) { bestScore = score; best = candidate; }
+      }
+      if (!best || bestScore < 0.6) continue;
+      const located = locateInLines(lines, lineHan, joined, mains.get(best.after), best.offset);
+      if (located) note.layout_position = located;
+      if (best.term && best.term_after) {
+        const candidate = locateInLines(lines, lineHan, joined, mains.get(best.term_after), best.term_offset);
+        if (candidate) note.candidate_position = candidate;
+      }
+    }
+  }
+  return output;
+}
+
+export const LAYOUT_MODES = Object.freeze(["legacy", "lines"]);
+
+export function normalizeLayoutMode(value, env = process.env) {
+  const mode = asText(value) || asText(env?.OLDBOOK_LAYOUT_MODE) || "legacy";
+  if (!LAYOUT_MODES.includes(mode)) {
+    throw Object.assign(new Error(`不支持的版面模式：${mode}`), { status: 400 });
+  }
+  return mode;
+}
+
+export function isLineLevelResult(result) {
+  // ProjectStore.view() returns the project with the result's pages; the OCR
+  // engine is named in the result descriptor and the result workflow.
+  const descriptor = Array.isArray(result?.results)
+    ? result.results.find(item => item?.id === result.active_result_id) : null;
+  return /pp-?ocr/iu.test([result?.provider, result?.model, descriptor?.provider, descriptor?.model,
+    result?.workflow?.ocr_provider].filter(Boolean).join(" "));
+}
+
+// Evidence for the model in lines mode: reading-ordered text with the role the
+// layout layer decided. Coordinates, widths and confidences stay in the program.
+export function layoutPageEvidence(layout, page, resultId) {
+  const pageNumber = page?.page_number ?? layout.page_number;
+  const lineById = new Map(layout.lines.map(line => [line.line_id, line]));
+  const evidenceId = line => `p${pageNumber}:${resultId}:${line.source_region_id ?? line.line_id}`;
+  const noteByFirstLine = new Map(layout.notes.map(note => [note.line_ids[0], note]));
+  const inNote = new Set(layout.notes.flatMap(note => note.line_ids));
+  const regions = [];
+  for (const lineId of layout.reading_order) {
+    const line = lineById.get(lineId);
+    if (!line?.text) continue;
+    const note = noteByFirstLine.get(lineId);
+    if (note) {
+      const anchor = note.anchor_line_id ? lineById.get(note.anchor_line_id) : null;
+      const termLine = note.candidate_term ? lineById.get(note.candidate_term.line_id) : null;
+      regions.push({ evidence_id: evidenceId(line), role: "note", text: note.text,
+        after: anchor ? evidenceId(anchor) : null, offset: note.anchor_offset,
+        ...(termLine ? { term: note.candidate_term.term, term_after: evidenceId(termLine), term_offset: note.candidate_term.offset } : {}),
+        ...(note.continues_from_previous_page ? { continues_from_previous_page: true } : {}) });
+      continue;
+    }
+    if (inNote.has(lineId)) continue;
+    regions.push({ evidence_id: evidenceId(line), role: "main", text: line.text });
+  }
+  for (const line of layout.lines) {
+    if (line.zone === "BanxinZone" && line.text) regions.push({ evidence_id: evidenceId(line), role: "banxin", text: line.text });
+  }
+  return { page_number: pageNumber, volume: page?.volume || null, source_page: page?.source_page || pageNumber, regions };
+}
+
+function hanOnly(value) {
+  return [...String(value || "")].filter(char => /\p{Script=Han}/u.test(char)).join("");
+}
+
+// Deterministic check: a poem line that matches a layout note (role=note)
+// closely but no main-text column has been taken from the 夹注. Matching
+// allows one changed character in five, because the model may have
+// "corrected" the quotation; regions without a layout role (block OCR) are
+// not evidence either way.
+const NOTE_LINE_TOLERANCE = 0.2;
+
+function closeIn(text, regions) {
+  const limit = Math.floor(Array.from(text).length * NOTE_LINE_TOLERANCE);
+  return regions.some(region => region && bestSubstringMatch(text, region).distance <= limit);
+}
+
+export function checkLinesAgainstLayout(payload, pageBundles) {
+  const textsByPage = new Map();
+  for (const bundle of pageBundles || []) {
+    const entry = textsByPage.get(bundle.page_number) || { main: [], note: [] };
+    for (const result of bundle.results || []) {
+      for (const region of result.regions || []) {
+        if (region.role === "main") entry.main.push(hanOnly(region.text));
+        if (region.role === "note") entry.note.push(hanOnly(region.text));
+      }
+    }
+    textsByPage.set(bundle.page_number, entry);
+  }
+  const warnings = [];
+  (Array.isArray(payload?.entries) ? payload.entries : []).forEach((entry, entryIndex) => {
+    const pages = (entry?.source_pages || []).map(Number);
+    const main = pages.flatMap(page => textsByPage.get(page)?.main || []);
+    const note = pages.flatMap(page => textsByPage.get(page)?.note || []);
+    if (!note.length) return;
+    const lines = [];
+    (Array.isArray(entry?.lines) ? entry.lines : []).forEach((line, index) => {
+      const text = hanOnly(line);
+      if (text.length >= 4 && closeIn(text, note) && !closeIn(text, main)) lines.push(index + 1);
+    });
+    if (lines.length) {
+      warnings.push({ code: "note_text_in_lines", entry_index: entryIndex, lines, source_pages: pages,
+        message: "诗句文字只出现在版面判定的夹注中" });
+    }
+  });
+  return warnings;
+}
+
+// Veto gate after the last attempt: lines still flagged as note text are
+// taken out of lines. Later note positions move up; a note on a removed line
+// moves to the end of the line before it.
+export function vetoNoteTextInLines(payload, warnings) {
+  const flagged = (warnings || []).filter(item => item.code === "note_text_in_lines");
+  if (!flagged.length) return { payload, warnings: [] };
+  const output = structuredClone(payload);
+  const removed = [];
+  for (const warning of flagged) {
+    const entry = output.entries?.[warning.entry_index];
+    if (!entry || !Array.isArray(entry.lines)) continue;
+    const drop = new Set(warning.lines);
+    const kept = entry.lines.filter((_, index) => !drop.has(index + 1));
+    if (!kept.length) continue;
+    const newLine = line => line - warning.lines.filter(number => number < line).length;
+    const move = position => {
+      if (position?.field !== "lines") return position;
+      if (!drop.has(position.line)) return { ...position, line: newLine(position.line) };
+      const before = newLine(position.line) - 1;
+      return before >= 1 ? { field: "lines", line: before, offset: sentenceEndOffset(kept[before - 1]) }
+        : { field: "lines", line: 1, offset: 0 };
+    };
+    entry.notes = (entry.notes || []).map(note => {
+      if (!note || typeof note !== "object") return note;
+      const next = { ...note };
+      for (const key of ["position", "layout_position", "candidate_position", "program_position"]) {
+        if (next[key]) next[key] = move(next[key]);
+      }
+      return next;
+    });
+    entry.lines = kept;
+    removed.push({ code: "note_text_removed_from_lines", entry_index: warning.entry_index, lines: warning.lines,
+      source_pages: warning.source_pages, message: "重试后仍混入诗句的夹注文字已从 lines 移除，待人工复核" });
+  }
+  return { payload: output, warnings: removed };
+}
+
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
+
+function baseRuleTexts() {
   return [
     "1. 不翻译、不改写、不补写原书没有的句子；保留繁体字、异体字、人名和原注。",
     "2. 删除扫描机构、数位化、典藏等后加水印，不把版心、页码、书口和刻印信息混入正文。",
     "3. 恢复竖排从右到左、每栏从上到下的阅读顺序。大字正文旁的双行小字通常是逐句注文，不得混入诗句。",
     "4. 卷名、年次（如乙卯年、丙辰年）和其他目录标题不能遗漏。所有目录标题都使用 kind=heading，并用数字 heading_level=1..6 表示抽象层级（1 最高）；通常卷名为 1、卷内年次为 2，但应按原书实际目录关系判断，不把年份写进某首诗的 title/subtitle。作品组题使用 series，不属于目录层级。扉页题字、卷端撰注者、出版题记等使用 book_text。作者传使用 biography 和 prose。",
-    "5. 诗歌放入 lines，lines 的每个数组元素必须是一个完整诗句并带现代标点，不得把两句、四句或整首粘成一个元素。绝句、律诗的奇数句末通常用逗号，偶数句末通常用句号；前台会把相邻两句合为一个排版段落，所以 JSON 中仍须一项一句。古体诗依句意断句，一般也以相邻两句为一个语意段。词、曲必须按词牌或曲牌句式断句，并用一个空字符串作为上下阕分隔。散文放入 prose；夹注放入 notes。小字中的引诗、典故和自注，即使恰好是五言或七言，也不得为凑足绝句或律诗句数而放入 lines；紧接“某人诗也”“自注”“详案”等说明的引文应保留在 notes。若去除注文后大字正文只有四句，就按四句保存，不得用注文补成八句。每条注必须用 position 记录圈号插入位置，不得用所注的几个字或整句作为 marker：诗句位置为 {field:'lines',line:从1开始的行号,offset:该行第几个Unicode字符后}，独立题下注为 {field:'title',offset:标题第几个Unicode字符后}，组题下注为 {field:'series',offset:组题第几个Unicode字符后}。必须先从注文内容和原版位置找出被注的具体词语，再把 offset 设在该词语之后；不得为省事统一挂在诗句末尾，也不得把同句中所注词语不同的两条注文合并。notes[].text 必须按完整句意添加现代中文标点，正确断开书名、人名、篇名、引诗和按语，不得只在末尾机械加句号，也不得改变任何原文字词。注文中的书名、篇名一律使用全角书名号《》，不得一部分加书名号、一部分保留裸写；书名下的篇章合写为《书名·篇名》，作者加作品名写为“作者《作品名》”，书名与篇名分别出现时分别加书名号。例：《诗·魏风·葛屦》：掺掺女手。《吴越春秋》：越王愁心苦志。庾信《愁赋》：攻许愁城终不破。《晋书·阮籍传》：车驾所穷，辄痛哭而返。《韩非子》有《孤愤》篇。《楚辞》有《卜居》篇。《宋史·王陶传》：微时苦贫。《魏志·管辂传》：倚树哀吟。《虞翻别传》：死以青蝇为吊客。只有作品名不明、仅作泛称的“陆游诗：……”或“李贺诗：……”不加书名号；单独的“书曰”“诗云”等引述语也不是书名。输出前逐条扫描 notes[].text，确认每个可识别的书名和篇名都已成对使用《》。书名号只属于现代标点，不得借此改动原文字词。序题附近出现的署名只有版面明确表明作者关系时才写入 author，不能从文末落款臆造标题作者。",
+    "5. 诗歌放入 lines，lines 的每个数组元素必须是一个完整诗句并带现代标点，不得把两句、四句或整首粘成一个元素。绝句、律诗的奇数句末通常用逗号，偶数句末通常用句号；前台会把相邻两句合为一个排版段落，所以 JSON 中仍须一项一句。古体诗依句意断句，一般也以相邻两句为一个语意段。词、曲必须按词牌或曲牌句式断句，并用一个空字符串作为上下阕分隔。散文放入 prose；夹注放入 notes。小字中的引诗、典故和自注，即使恰好是五言或七言，也不得为凑足绝句或律诗句数而放入 lines；紧接“某人诗也”“自注”“详案”等说明的引文应保留在 notes。若去除注文后大字正文只有四句，就按四句保存，不得用注文补成八句。每条注必须用 position 记录圈号插入位置，不得用所注的几个字或整句作为 marker：诗句位置为 {field:'lines',line:从1开始的行号,offset:该行第几个Unicode字符后}，独立题下注为 {field:'title',offset:标题第几个Unicode字符后}，组题下注为 {field:'series',offset:组题第几个Unicode字符后}。必须先从注文内容和原版位置找出被注的具体词语，再把 offset 设在该词语之后；找不到具体被注词语时才挂在该句句末（句末标点之前），不得为省事统一挂在诗句末尾，也不得把同句中所注词语不同的两条注文合并。notes[].text 必须按完整句意添加现代中文标点，正确断开书名、人名、篇名、引诗和按语，不得只在末尾机械加句号，也不得改变任何原文字词。注文中的书名、篇名一律使用全角书名号《》，不得一部分加书名号、一部分保留裸写；书名下的篇章合写为《书名·篇名》，作者加作品名写为“作者《作品名》”，书名与篇名分别出现时分别加书名号。例：《诗·魏风·葛屦》：掺掺女手。《吴越春秋》：越王愁心苦志。庾信《愁赋》：攻许愁城终不破。《晋书·阮籍传》：车驾所穷，辄痛哭而返。《韩非子》有《孤愤》篇。《楚辞》有《卜居》篇。《宋史·王陶传》：微时苦贫。《魏志·管辂传》：倚树哀吟。《虞翻别传》：死以青蝇为吊客。只有作品名不明、仅作泛称的“陆游诗：……”或“李贺诗：……”不加书名号；单独的“书曰”“诗云”等引述语也不是书名。输出前逐条扫描 notes[].text，确认每个可识别的书名和篇名都已成对使用《》。书名号只属于现代标点，不得借此改动原文字词。序题附近出现的署名只有版面明确表明作者关系时才写入 author，不能从文末落款臆造标题作者。",
     "6. 组诗必须拆成一首一个 poem 条目，并用相同 series.title、递增 series.index 和可确认的 series.total 关联。组诗总题只能写在 series.title；除非原书另有子题，各首 title 留空，禁止把总题或首句复制为每首题名。若版面上“感怀杂咏”一类总题只出现一次，后面连续多首诗都应写为 title=''、series.title='感怀杂咏'，不得让每首 poem 的 title 都重复“感怀杂咏”。只有版面确实再次印出同一题名时，才能新建同名 title。前台依据 series.index 显示“其一、其二”等中文序次，JSON 只记录数字。近体诗按每句字数、句数、偶数句押韵及版面题名共同判体：七绝为四个七言句，七律为八个七言句，五绝为四个五言句，五律为八个五言句。没有独立题名的连续作品不得用首句冒充题名，应结合上方总题建立 series。古体诗、乐府、词、曲、联句等须按原书题名、体式、分阕和版面边界处理，不得强行套用绝句或律诗句数。每首的 notes 必须紧随该首保存，不得汇总到组末。",
     "7. 序跋、传记等 prose 必须按文意添加现代中文标点，并按论旨转换、叙事阶段、评议、作序缘起和落款划分自然段，以两个换行符分段；不要按固定字数机械断句或分段。只能增加标点和空白，不得改变字词。无法确认的字或边界不要擅断，在 issues 中记录候选；不要使用 Markdown。",
     "8. 辨认题名必须结合字号、栏位、题名后的注文和下一题名位置，不得把正文首句当题名，也不得因换页把同一首诗拆开。较长题名按现代句意添加逗号、句号、冒号或引号；嵌在题名旁的小字注文仍进入 notes，不得混进 title。版面以连续方框、空格或明显缺刻表示缺字时，按每个缺字保留一个“□”，不得猜补。相邻题名之间若同时出现前作续文和后作正文，应按题名所在栏位及五七言句数分别归属；证据不足时保留原边界并写入 issues。",
     "9. 输出前必须逐条执行字段一致性终检：form 若为五绝、七绝，lines 必须恰为四句且每句分别为五字、七字；form 若为五律、七律，lines 必须恰为八句且每句分别为五字、七字。证据不足以修正作品边界时，必须把 form 留空并写入 issues，不得返回已知与句数或字数冲突的体裁。任何拆句、合句、增删句或改题操作后，必须重新核对全部 notes[].position：line 必须指向现存诗句，offset 不得超过对应诗句、title 或 series.title 的 Unicode 字符数；只有来源证据支持时才移动注码，无法确定时保留有效锚点并写入 issues，严禁留下越界 position。",
   ];
+}
+
+const stripNumber = rule => rule.replace(/^\d+\. /u, "");
+const numberRules = rules => rules.map((rule, index) => `${index + 1}. ${stripNumber(rule)}`);
+
+export function buildEbookRules() {
+  return numberRules(baseRuleTexts());
+}
+
+function batchRuleTexts(allowedPages) {
+  return [
+    `本次唯一允许输出的目标页是 ${allowedPages}。context_before 和 context_after 只能判断边界，任何来自这些页的题名、正文、注文都不得输出。程序会逐条检查 source_pages 和 evidence_refs，越界候选会被拒绝。`,
+    "每个条目必须列出目标页 OCR 区域的 evidence_refs；不得虚构 ID。source_pages 必须由这些目标证据所在页组成，不能为空。",
+    "只有 open_entries 中列出的条目可以 action=continue。目标页末作品未完时，只输出目标页实际出现的部分并设 boundary_state=open；下一批再续接。不要为了凑足绝句或律诗而读取 context_after。",
+    "禁止重复已经存在于 open_entries 中的正文。续接时只输出本目标页新增的句子；同一候选内不得重复整首、连续两句或注文。"
+  ];
+}
+
+export function ebookPromptRules(allowedPages, options = {}) {
+  return numberRules([
+    ...baseRuleTexts(),
+    ...(options.layout_mode === "lines" ? [LAYOUT_LINES_RULE] : []),
+    ...batchRuleTexts(allowedPages)
+  ]);
+}
+
+export function ebookPromptVersion(options = {}) {
+  const digest = createHash("sha256").update(ebookPromptRules("<target_pages>", options).join("\n")).digest("hex");
+  return `rules-${digest.slice(0, 12)}`;
 }
 
 /** @deprecated 仅用于解释旧运行记录；新任务使用 buildEbookPrompt。 */
@@ -686,13 +1031,14 @@ export function buildClassicRetryPrompt(diagnostics) {
       width: Number.isInteger(line?.width) ? line.width : null
     })) : [],
     lines: Array.isArray(item?.lines) ? item.lines.filter(Number.isInteger) : [],
-    source_pages: Array.isArray(item?.source_pages) ? item.source_pages.filter(Number.isInteger) : []
+    source_pages: Array.isArray(item?.source_pages) ? item.source_pages.filter(Number.isInteger) : [],
+    ...(Array.isArray(item?.missing) ? { missing: item.missing.map(entry => asText(entry?.text)).filter(Boolean) } : {})
   }));
   return [
     "上一候选存在程序可以确定的问题。请按原规则重新生成同一目标批次的完整 JSON，不得输出解释。",
     "只根据双 OCR 和版面证据修正，不得为满足句数或字数而补造、复制、挪用正文。",
     "若完整作品实际只有四句，应按绝句判断；只有八句且每句字数相符时才能判为律诗。超过固定句数时即使 boundary_state=open 也不得沿用绝句或律诗体裁。证据不足时 form 留空并在 issues 记录，不要用错误体裁强行闭合。",
-    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。",
+    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。note_text_in_lines 表示 lines 中列出的诗句文字只出现在版面判定的夹注（role=note）中：把它移回对应的 notes，lines 只保留 role=main 的大字正文。main_text_missing 表示版面判定的大字正文列（missing 中列出 OCR 读法）没有出现在结果里：回查对应页证据，把遗漏的诗句、题名或散文按原位置补进相应条目；若确认是印章、页码、刊记等不属于正文的文字，可以不补，并在 issues 中说明。",
     `机器诊断：${JSON.stringify(safeDiagnostics)}`
   ].join("\n");
 }
@@ -863,11 +1209,7 @@ export function buildEbookPrompt(documentTitle, pageBundles, previousEntries, le
     `当前项目书名：${JSON.stringify(asText(documentTitle) || "书名待定")}。只把它作为识别上下文，不得凭书名补写正文。`,
     "同一页可能提供两套 OCR。它们不是两篇文本：请逐项比对，以人工校正后的文字为最高优先级，并利用另一套结果补足明显漏字或版面类别。",
     "严格要求：",
-    ...buildEbookRules(),
-    `9. 本次唯一允许输出的目标页是 ${JSON.stringify(allowedPages)}。context_before 和 context_after 只能判断边界，任何来自这些页的题名、正文、注文都不得输出。程序会逐条检查 source_pages 和 evidence_refs，越界候选会被拒绝。`,
-    "10. 每个条目必须列出目标页 OCR 区域的 evidence_refs；不得虚构 ID。source_pages 必须由这些目标证据所在页组成，不能为空。",
-    "11. 只有 open_entries 中列出的条目可以 action=continue。目标页末作品未完时，只输出目标页实际出现的部分并设 boundary_state=open；下一批再续接。不要为了凑足绝句或律诗而读取 context_after。",
-    "12. 禁止重复已经存在于 open_entries 中的正文。续接时只输出本目标页新增的句子；同一候选内不得重复整首、连续两句或注文。",
+    ...ebookPromptRules(JSON.stringify(allowedPages), options),
     "边界示例：若目标页47只有《某诗》题名、上下文页48才出现正文，则本批只输出题名，source_pages=[47]，boundary_state=open；处理第48页时 action=continue 并只输出第48页正文。若上下文页49出现《下一诗》，处理第48页时完全不得输出它。",
     learningContext ? `以下是本项目由修改历史自动提炼的经验。它只用于提示可能的惯例和易错点；当前原图、人工校正文和本批 OCR 证据优先，不得机械套用：\n${learningContext}` : "",
     `输出形状：${JSON.stringify(expected)}`,
@@ -881,18 +1223,49 @@ export function buildEbookPrompt(documentTitle, pageBundles, previousEntries, le
   ].join("\n");
 }
 
-async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens }) {
+function envFlag(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === "") return fallback;
+  return !/^(0|false|no|off)$/iu.test(String(value).trim());
+}
+
+function envPositiveInt(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
+const MIN_ANSWER_TOKENS = 4096;
+
+export function siliconFlowGenerationConfig(env = process.env) {
+  const enableThinking = envFlag(env.SILICONFLOW_ENABLE_THINKING, true);
+  const thinkingBudget = enableThinking ? envPositiveInt(env.SILICONFLOW_THINKING_BUDGET) || 8192 : null;
+  const requested = envPositiveInt(env.SILICONFLOW_MAX_TOKENS) || (enableThinking ? 16384 : 8192);
+  const maxTokens = enableThinking ? Math.max(requested, thinkingBudget + MIN_ANSWER_TOKENS) : Math.max(1024, requested);
+  const timeoutMs = envPositiveInt(env.SILICONFLOW_TIMEOUT_MS) || DEFAULT_REQUEST_TIMEOUT_MS;
+  return { enable_thinking: enableThinking, thinking_budget: thinkingBudget, max_tokens: maxTokens, timeout_ms: timeoutMs };
+}
+
+// With thinking on, a 5-page chunk often spends the whole thinking budget and
+// takes 3-5 minutes; 180 s cut such chunks off. A request that still times out
+// is tried once more, then the chunk is split into smaller ones by the caller.
+const DEFAULT_REQUEST_TIMEOUT_MS = 480_000;
+const TIMEOUT_ATTEMPTS = 2;
+
+function isTimeout(error) {
+  return error?.name === "TimeoutError" || error?.name === "AbortError" || /timeout|timed out/iu.test(String(error?.message || ""));
+}
+
+export function buildSiliconFlowRequestVariants({ model, messages, max_tokens: maxTokens, enable_thinking: enableThinking = false, thinking_budget: thinkingBudget = null }) {
+  const common = { model, messages, temperature: 0.1, max_tokens: maxTokens, enable_thinking: Boolean(enableThinking) };
+  if (enableThinking && thinkingBudget) common.thinking_budget = thinkingBudget;
+  return [{ ...common, response_format: { type: "json_object" } }, common];
+}
+
+async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens, generation = siliconFlowGenerationConfig() }) {
   const endpoint = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
-  const common = {
-    model,
-    messages,
-    temperature: 0.1,
-    max_tokens: maxTokens
-  };
-  const variants = [
-    { ...common, enable_thinking: false, response_format: { type: "json_object" } },
-    common
-  ];
+  const variants = buildSiliconFlowRequestVariants({
+    model, messages, ...generation,
+    max_tokens: Math.max(maxTokens || 0, generation.max_tokens)
+  });
   let lastError;
 
   for (let variantIndex = 0; variantIndex < variants.length; variantIndex += 1) {
@@ -902,7 +1275,7 @@ async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens 
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
           body: JSON.stringify(variants[variantIndex]),
-          signal: AbortSignal.timeout(180_000)
+          signal: AbortSignal.timeout(generation.timeout_ms || DEFAULT_REQUEST_TIMEOUT_MS)
         });
         const body = await response.json().catch(() => ({}));
         if (response.ok) {
@@ -921,6 +1294,10 @@ async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens 
         if (error.status === 400 && variantIndex === 0) break;
         if (error.status && ![429, 503, 504].includes(error.status)) throw error;
         if (attempt === 3) throw error;
+        if (isTimeout(error) && attempt + 1 >= TIMEOUT_ATTEMPTS) {
+          throw Object.assign(new Error(`硅基流动请求超时（${Math.round((generation.timeout_ms || DEFAULT_REQUEST_TIMEOUT_MS) / 1000)} 秒，已重试）`),
+            { code: "request_timeout", cause: error });
+        }
         await delay(1_000 * 2 ** attempt);
       }
     }
@@ -1110,7 +1487,8 @@ export class EbookStore {
       model: process.env.SILICONFLOW_MODEL || DEFAULT_MODEL,
       chunk_size: DEFAULT_CHUNK_SIZE,
       context_overlap: DEFAULT_CONTEXT_OVERLAP,
-      ...warningOnlyGenerationPolicy()
+      ...warningOnlyGenerationPolicy(),
+      generation: siliconFlowGenerationConfig()
     };
   }
 
@@ -1285,7 +1663,7 @@ export class EbookStore {
         apiKey: process.env.SILICONFLOW_API_KEY,
         baseUrl: config.base_url,
         model,
-        maxTokens: Math.max(1024, Number(process.env.SILICONFLOW_MAX_TOKENS) || 8192),
+        maxTokens: siliconFlowGenerationConfig().max_tokens,
         messages
       });
       let parsed;
@@ -1450,6 +1828,7 @@ export class EbookStore {
         throw Object.assign(new Error("候选链后续校订目前只支持 single-pass-v1"), { status: 400 });
       }
       const policy = warningOnlyGenerationPolicy();
+      const layoutMode = normalizeLayoutMode(options.layout_mode);
       const validationMode = policy.validation_mode;
       const maxAttempts = policy.max_attempts;
       if (pipeline === TRI_PASS_PIPELINE && resultIds.length < 2) {
@@ -1517,7 +1896,8 @@ export class EbookStore {
           include_learning_context: options.include_learning_context !== false,
           chunk_size: chunkSize, context_overlap: DEFAULT_CONTEXT_OVERLAP,
           adaptive_single_page_fallback: pipeline !== CLASSIC_POETRY_PIPELINE, pipeline,
-          validation_mode: validationMode, max_attempts: maxAttempts,
+          validation_mode: validationMode, max_attempts: maxAttempts, layout_mode: layoutMode,
+          prompt_version: ebookPromptVersion({ layout_mode: layoutMode }), generation_config: siliconFlowGenerationConfig(),
           workflow_step_id: workflowStepId || null, manual_prompt: manualPrompt || null,
           base_candidate_run_id: baseCandidateRunId || null },
         input: { document: documentBeforeRun, learning_context: learningContext,
@@ -1541,6 +1921,8 @@ export class EbookStore {
         adaptive_single_page_fallback: pipeline !== CLASSIC_POETRY_PIPELINE,
         validation_mode: validationMode,
         max_attempts: maxAttempts,
+        layout_mode: layoutMode,
+        prompt_version: ebookPromptVersion({ layout_mode: layoutMode }),
         completed_through: resumeAt - 1,
         chunks: resumeAt === start ? [] : (document.generation.chunks || []),
         open_entries: resumeAt === start ? [] : (document.generation.open_entries || []),
@@ -1552,6 +1934,52 @@ export class EbookStore {
       };
 
       const resultMaps = loaded.map(result => new Map(result.pages.map(page => [page.page_number, page])));
+      const layoutMaps = loaded.map(result => layoutMode === "lines" && isLineLevelResult(result)
+        ? new Map(buildBookLayout(result.pages).map(layout => [layout.page_number, layout]))
+        : null);
+      const chunkEvidence = (index, pageNumber, resultId) => {
+        const page = resultMaps[index].get(pageNumber) || { page_number: pageNumber, regions: [] };
+        const layout = layoutMaps[index]?.get(pageNumber);
+        return layout ? layoutPageEvidence(layout, page, resultId) : pageEvidence(page, resultId);
+      };
+      // Edit gate inputs: line-level OCR main text, the other OCR, and (when the
+      // project has one) the reference edition with a learned script map.
+      const gateMode = ["off", "report", "revert"].includes(process.env.OLDBOOK_EDIT_GATE) ? process.env.OLDBOOK_EDIT_GATE : "report";
+      const readOptionalJson = file => fs.readFile(path.join(this.projectsRoot, id, file), "utf8").then(JSON.parse).catch(() => null);
+      const gateReference = gateMode === "off" ? null : await readOptionalJson("references/yiyuji-txt.json");
+      const gateScriptMap = gateMode === "off" ? {} : (await readOptionalJson("references/script-map.json")) || {};
+      const gateInverse = inverseScriptMap(gateScriptMap);
+      const toSimplified = text => [...String(text || "")].map(char => gateInverse[char] || char).join("");
+      const primaryIndex = Math.max(0, loaded.findIndex(result => isLineLevelResult(result)));
+      const pageText = (index, pageNumber, mainOnly) => {
+        const layout = layoutMaps[index]?.get(pageNumber);
+        if (layout && mainOnly) {
+          return layout.reading_order.map(lineId => layout.lines.find(line => line.line_id === lineId))
+            .filter(line => line && (line.zone === "MainZone" || line.zone === "UnclassifiedZone")).map(line => line.text).join("");
+        }
+        return (resultMaps[index].get(pageNumber)?.regions || []).map(region => region.edited_text ?? region.raw_text ?? "").join("");
+      };
+      const gateChunk = entries => gateMode === "off" ? [] : gateEntries(entries, {
+        primaryFor: page => pageText(primaryIndex, page, true),
+        secondaryFor: page => loaded.length > 1 ? pageText(primaryIndex === 0 ? 1 : 0, page, false) : "",
+        findReference: entry => {
+          if (!gateReference) return "";
+          const best = findReferenceVerses({ ...entry, title: toSimplified(entry.title),
+            lines: (entry.lines || []).map(toSimplified) }, gateReference, { limit: 1 })[0];
+          return best && best.score >= 0.5 ? best.text : "";
+        },
+        scriptMap: gateScriptMap, mode: gateMode
+      });
+      // Main-text completeness uses the line-level OCR layout in every layout mode.
+      const completenessLayouts = new Map(buildBookLayout(loaded[primaryIndex].pages)
+        .map(layout => [layout.page_number, layoutMainLines(layout)]));
+      const missingMainText = (parsed, pageStart, pageEnd) => findMissingMainText({
+        pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
+        mainLinesByPage: completenessLayouts,
+        outputText: [...(Array.isArray(parsed?.entries) ? parsed.entries : []),
+          ...document.entries.filter(entry => entry.source_pages?.some(page => page >= pageStart - 1 && page <= pageEnd))]
+          .map(entryMainText).join("|")
+      });
       const processChunk = async (pageStart, pageEnd, adaptiveDepth = 0) => {
         const contextStart = Math.max(1, pageStart - DEFAULT_CONTEXT_OVERLAP);
         const contextEnd = Math.min(pageCount, pageEnd + DEFAULT_CONTEXT_OVERLAP);
@@ -1562,7 +1990,7 @@ export class EbookStore {
             context_only: pageNumber < pageStart || pageNumber > pageEnd,
             results: resultIds.map((resultId, index) => ({
               result_id: resultId,
-              ...pageEvidence(resultMaps[index].get(pageNumber) || { page_number: pageNumber, regions: [] }, resultId)
+              ...chunkEvidence(index, pageNumber, resultId)
             }))
           });
         }
@@ -1598,7 +2026,7 @@ export class EbookStore {
               apiKey: process.env.SILICONFLOW_API_KEY,
               baseUrl: config.base_url,
               model,
-              maxTokens: Math.max(16384, Number(process.env.SILICONFLOW_MAX_TOKENS) || 0),
+              maxTokens: Math.max(16384, siliconFlowGenerationConfig().max_tokens),
               projectId: id,
               documentTitle: project.source?.book_title || project.title,
               document,
@@ -1626,59 +2054,102 @@ export class EbookStore {
             { role: "user", content: classic
               ? buildClassicPoetryPrompt(bundles, previousEntries, { manual_prompt: manualPrompt })
               : buildEbookPrompt(project.source?.book_title || project.title, bundles, previousEntries, learningContext,
-                { manual_prompt: manualPrompt, current_entries: inheritedEntries.filter(entry =>
+                { manual_prompt: manualPrompt, layout_mode: layoutMode, current_entries: inheritedEntries.filter(entry =>
                   entry.source_pages.some(page => page >= pageStart && page <= pageEnd)) }) }
           ];
+          let best = null;
+          let messages = baseMessages;
           for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-          const messages = baseMessages;
-          const response = await siliconFlowRequest({
-            apiKey: process.env.SILICONFLOW_API_KEY,
-            baseUrl: config.base_url,
-            model,
-            maxTokens: Math.max(1024, Number(process.env.SILICONFLOW_MAX_TOKENS) || 8192),
-            messages
-          });
-          let parsed;
-          let validation;
-          try {
-            parsed = parseModelJson(response.content);
-          } catch (error) {
-            if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
-            validation = { ok: false, mode: "parse", warnings: error.diagnostics, entries: 0 };
+            let response;
+            try {
+              response = await siliconFlowRequest({
+                apiKey: process.env.SILICONFLOW_API_KEY,
+                baseUrl: config.base_url,
+                model,
+                maxTokens: siliconFlowGenerationConfig().max_tokens,
+                messages
+              });
+            } catch (error) {
+              // A timed-out chunk is retried as smaller chunks instead of failing the whole run.
+              if (error.code !== "request_timeout" || pipeline === CLASSIC_POETRY_PIPELINE) throw error;
+              lastError = Object.assign(error, { diagnostics: [{ code: "request_timeout", message: error.message,
+                source_pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index) }] });
+              if (runRecord) {
+                await this.history.recordRunStep(id, runRecord.id, {
+                  kind: "structure-chunk-error", start_page: pageStart, end_page: pageEnd, attempt,
+                  error: { code: "request_timeout", message: error.message }
+                });
+              }
+              break;
+            }
+            let parsed;
+            let validation;
+            try {
+              parsed = parseModelJson(response.content);
+            } catch (error) {
+              if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
+              validation = { ok: false, mode: "parse", warnings: error.diagnostics, entries: 0 };
+              if (runRecord) {
+                await this.history.recordRunStep(id, runRecord.id, {
+                  kind: "structure-chunk", start_page: pageStart, end_page: pageEnd, attempt,
+                  request: { model, messages }, response: { content: response.content, parsed: null, usage: response.usage },
+                  validation
+                });
+              }
+              if (attempt < maxAttempts) {
+                messages = buildRetryMessages(baseMessages, response.content, error.diagnostics);
+                continue;
+              }
+              if (best) break;
+              throw error;
+            }
+            if (layoutMode === "lines") parsed = attachLayoutPositions(parsed, bundles);
+            try {
+              if (classic) {
+                trimClassicContextOutput(parsed, bundles, pageStart, pageEnd, document);
+                attachPageEvidenceRefs(parsed, bundles);
+              }
+              validation = (classic ? validateClassicChunk : validateGeneratedChunk)(document, parsed, {
+                pageStart, pageEnd, pageBundles: bundles, openEntryIds
+              });
+              if (layoutMode === "lines") {
+                const layoutWarnings = checkLinesAgainstLayout(parsed, bundles);
+                if (layoutWarnings.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...layoutWarnings] };
+              }
+              if (!classic) {
+                const missing = missingMainText(parsed, pageStart, pageEnd);
+                if (missing.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...missing] };
+              }
+            } catch (error) {
+              if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
+              validation = { ok: true, mode: "warnings", bypassed: true, warnings: error.diagnostics,
+                entries: Array.isArray(parsed.entries) ? parsed.entries.length : 0 };
+            }
             if (runRecord) {
               await this.history.recordRunStep(id, runRecord.id, {
                 kind: "structure-chunk", start_page: pageStart, end_page: pageEnd, attempt,
-                request: { model, messages }, response: { content: response.content, parsed: null, usage: response.usage },
+                request: { model, messages }, response: { content: response.content, parsed, usage: response.usage },
                 validation
               });
             }
-            throw error;
+            best = pickBetterAttempt(best, { attempt, parsed, response, validation });
+            const retryable = retryableDiagnostics(validation.warnings);
+            if (!retryable.length || attempt >= maxAttempts) break;
+            messages = buildRetryMessages(baseMessages, response.content, retryable);
           }
-          try {
-            if (classic) {
-              trimClassicContextOutput(parsed, bundles, pageStart, pageEnd, document);
-              attachPageEvidenceRefs(parsed, bundles);
+          if (best) {
+            accepted = best.parsed;
+            acceptedResponse = best.response;
+            acceptedValidation = { ...best.validation, selected_attempt: best.attempt };
+          }
+          if (accepted && layoutMode === "lines") {
+            const vetoed = vetoNoteTextInLines(accepted, checkLinesAgainstLayout(accepted, bundles));
+            if (vetoed.warnings.length) {
+              accepted = vetoed.payload;
+              acceptedValidation = { ...acceptedValidation,
+                warnings: [...(acceptedValidation.warnings || []), ...vetoed.warnings] };
             }
-            validation = (classic ? validateClassicChunk : validateGeneratedChunk)(document, parsed, {
-              pageStart, pageEnd, pageBundles: bundles, openEntryIds
-            });
-          } catch (error) {
-            if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
-            validation = { ok: true, mode: "warnings", bypassed: true, warnings: error.diagnostics,
-              entries: Array.isArray(parsed.entries) ? parsed.entries.length : 0 };
           }
-          if (runRecord) {
-            await this.history.recordRunStep(id, runRecord.id, {
-              kind: "structure-chunk", start_page: pageStart, end_page: pageEnd, attempt,
-              request: { model, messages }, response: { content: response.content, parsed, usage: response.usage },
-              validation
-            });
-          }
-          accepted = parsed;
-          acceptedResponse = response;
-          acceptedValidation = validation;
-          break;
-        }
         }
         if (!accepted) {
           if (pipeline === TRI_PASS_PIPELINE || pipeline === CLASSIC_POETRY_PIPELINE) throw lastError;
@@ -1706,7 +2177,8 @@ export class EbookStore {
           if (cursor <= pageEnd) await processChunk(cursor, pageEnd, adaptiveDepth + 1);
           return;
         }
-        const chunkWarnings = [...(acceptedValidation?.warnings || [])];
+        const chunkWarnings = [...(acceptedValidation?.warnings || []),
+          ...(pipeline === CLASSIC_POETRY_PIPELINE ? [] : gateChunk(accepted?.entries))];
         mergeGenerated(document, accepted, pageStart, pageEnd,
           { allowedContinuationIds: openEntryIds, warningDiagnostics: chunkWarnings });
         acceptedValidation = { ...acceptedValidation, ok: true, mode: "warnings", warnings: chunkWarnings };

@@ -14,6 +14,7 @@
     "test:ocr": "python -m unittest discover -s packages/oldbook-cli/test/ocr -v",
     "ebook:generate": "node packages/oldbook-cli/src/ebook.mjs generate",
     "ebook:evaluate": "node packages/oldbook-cli/src/ebook.mjs evaluate",
+    "eval": "node packages/oldbook-cli/src/eval.mjs",
     "ebook:apply": "node packages/oldbook-cli/src/ebook.mjs apply",
     "ebook:candidates": "node packages/oldbook-cli/src/ebook.mjs list",
     "mcp": "node packages/oldbook-mcp/src/server.mjs",
@@ -38,6 +39,7 @@
     "ocr:remote-paddlevl": "python packages/oldbook-cli/src/ocr/run_remote_paddlevl.py"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.15.0",
     "@napi-rs/canvas": "^1.0.13",
     "@vitejs/plugin-react": "^6.1.1",
     "concurrently": "^9.2.1",
