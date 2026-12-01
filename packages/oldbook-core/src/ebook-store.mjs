@@ -799,7 +799,7 @@ export function checkLinesAgainstLayout(payload, pageBundles) {
   return warnings;
 }
 
-const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。纸面位置由程序另记为 layout_position，你不必输出。notes[].position 只记录语义位置：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），把 position 挂在该词语之后。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段，term_after 为它所在正文段，term_offset 为该词结束处）：确认无误就挂在该词之后，不对就依注文内容改挂；一条注涉及多个词语时挂在注文最先提到的那个。找不到具体被注词语时，挂在纸面所跟那一句的句末（句末标点之前）。";
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。纸面位置由程序另记为 layout_position，你不必输出。notes[].position 只记录语义位置：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），把 position 挂在该词语之后。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段，term_after 为它所在正文段，term_offset 为该词结束处）：确认无误就挂在该词之后，不对就依注文内容改挂；一条注涉及多个词语时挂在注文最先提到的那个。“某一作某”这类校勘注是例外：挂在被校的那个字或词之后，哪怕只有一个字。找不到具体被注词语时，挂在纸面所跟那一句的句末（句末标点之前）。";
 
 function baseRuleTexts() {
   return [

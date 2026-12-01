@@ -1,3 +1,4 @@
+import { parseVariantNote } from "./philology-rules.mjs";
 // Algorithmic page layout for vertical classical Chinese pages.
 // Geometry is decided here; the language model only ever sees the resulting
 // roles (main text, interlinear note, 版心), never raw coordinates.
@@ -231,6 +232,26 @@ function attachCandidateTerms(notes, sequence) {
     const from = index > 0 ? points[index - 1] : 0;
     const to = index + 1 < notes.length ? points[index + 1] : stream.length;
     const window = stream.slice(from, to);
+    const variant = parseVariantNote(note.text).variants[0];
+    if (variant) {
+      // 一作 notes collate one reading: anchor on the lemma itself, even a
+      // single character; an implicit lemma ends where the note is printed.
+      if (!variant.explicit) {
+        return { ...note, candidate_term: note.anchor_line_id
+          ? { line_id: note.anchor_line_id, term: null, offset: note.anchor_offset, basis: "variant" } : null };
+      }
+      const lemma = Array.from(variant.lemma);
+      let best = null;
+      for (let at = 0; at + lemma.length <= window.length; at += 1) {
+        if (!lemma.every((char, k) => window[at + k].char === char && window[at + k].line_id === window[at].line_id)) continue;
+        const distance = Math.abs(from + at - points[index]);
+        if (!best || distance < best.distance) best = { at, distance };
+      }
+      if (best) {
+        const last = window[best.at + lemma.length - 1];
+        return { ...note, candidate_term: { line_id: last.line_id, term: variant.lemma, offset: last.offset + 1, basis: "variant" } };
+      }
+    }
     const text = Array.from(note.text);
     for (let start = 0; start + MIN_TERM_LENGTH <= text.length; start += 1) {
       let best = null;
