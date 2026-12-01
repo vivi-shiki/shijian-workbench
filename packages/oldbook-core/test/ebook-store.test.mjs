@@ -29,7 +29,7 @@ test("ebook prompt uses the current title and supports broad poetry genres", () 
   assert.match(prompt, /人工曾将『雨集』校为『疑雨集』/);
   assert.match(prompt, /不得机械套用/);
   assert.match(prompt, /组题下注为 \{field:'series'/);
-  assert.match(prompt, /不得为省事统一挂在诗句末尾/);
+  assert.match(prompt, /所在那一句的句末/);
   assert.match(prompt, /每个缺字保留一个“□”/);
   assert.match(prompt, /allowed_evidence_ids/);
   assert.match(prompt, /context_after（正文已隔离/);
