@@ -1,3 +1,4 @@
+import { buildBookLayout } from "./layout-lines.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -55,7 +56,8 @@ export function warningOnlyGenerationPolicy(env = process.env) {
 
 export const RETRYABLE_DIAGNOSTIC_CODES = Object.freeze([
   "regulated_verse_line_width", "regulated_verse_line_count", "missing_line_punctuation",
-  "title_matches_first_line", "duplicate_line", "continuation_overlap", "context_leak", "invalid_candidate"
+  "title_matches_first_line", "duplicate_line", "continuation_overlap", "context_leak", "invalid_candidate",
+  "note_text_in_lines"
 ]);
 
 export function retryableDiagnostics(warnings) {
@@ -610,6 +612,88 @@ function pageEvidence(page, resultId) {
   };
 }
 
+export const LAYOUT_MODES = Object.freeze(["legacy", "lines"]);
+
+export function normalizeLayoutMode(value, env = process.env) {
+  const mode = asText(value) || asText(env?.OLDBOOK_LAYOUT_MODE) || "legacy";
+  if (!LAYOUT_MODES.includes(mode)) {
+    throw Object.assign(new Error(`不支持的版面模式：${mode}`), { status: 400 });
+  }
+  return mode;
+}
+
+export function isLineLevelResult(result) {
+  return /pp-?ocr/iu.test(`${result?.provider || ""} ${result?.model || ""}`);
+}
+
+// Evidence for the model in lines mode: reading-ordered text with the role the
+// layout layer decided. Coordinates, widths and confidences stay in the program.
+export function layoutPageEvidence(layout, page, resultId) {
+  const pageNumber = page?.page_number ?? layout.page_number;
+  const lineById = new Map(layout.lines.map(line => [line.line_id, line]));
+  const evidenceId = line => `p${pageNumber}:${resultId}:${line.source_region_id ?? line.line_id}`;
+  const noteByFirstLine = new Map(layout.notes.map(note => [note.line_ids[0], note]));
+  const inNote = new Set(layout.notes.flatMap(note => note.line_ids));
+  const regions = [];
+  for (const lineId of layout.reading_order) {
+    const line = lineById.get(lineId);
+    if (!line?.text) continue;
+    const note = noteByFirstLine.get(lineId);
+    if (note) {
+      const anchor = note.anchor_line_id ? lineById.get(note.anchor_line_id) : null;
+      regions.push({ evidence_id: evidenceId(line), role: "note", text: note.text,
+        after: anchor ? evidenceId(anchor) : null, offset: note.anchor_offset,
+        ...(note.continues_from_previous_page ? { continues_from_previous_page: true } : {}) });
+      continue;
+    }
+    if (inNote.has(lineId)) continue;
+    regions.push({ evidence_id: evidenceId(line), role: "main", text: line.text });
+  }
+  for (const line of layout.lines) {
+    if (line.zone === "BanxinZone" && line.text) regions.push({ evidence_id: evidenceId(line), role: "banxin", text: line.text });
+  }
+  return { page_number: pageNumber, volume: page?.volume || null, source_page: page?.source_page || pageNumber, regions };
+}
+
+function hanOnly(value) {
+  return [...String(value || "")].filter(char => /\p{Script=Han}/u.test(char)).join("");
+}
+
+// Deterministic check: a poem line whose characters only occur in a layout
+// note (never in main text) has been taken from the 夹注.
+export function checkLinesAgainstLayout(payload, pageBundles) {
+  const textsByPage = new Map();
+  for (const bundle of pageBundles || []) {
+    const entry = textsByPage.get(bundle.page_number) || { main: [], note: [] };
+    for (const result of bundle.results || []) {
+      for (const region of result.regions || []) {
+        if (region.role === "main") entry.main.push(hanOnly(region.text));
+        if (region.role === "note") entry.note.push(hanOnly(region.text));
+      }
+    }
+    textsByPage.set(bundle.page_number, entry);
+  }
+  const warnings = [];
+  (Array.isArray(payload?.entries) ? payload.entries : []).forEach((entry, entryIndex) => {
+    const pages = (entry?.source_pages || []).map(Number);
+    const main = pages.flatMap(page => textsByPage.get(page)?.main || []).join("|");
+    const note = pages.flatMap(page => textsByPage.get(page)?.note || []).join("|");
+    if (!note) return;
+    const lines = [];
+    (Array.isArray(entry?.lines) ? entry.lines : []).forEach((line, index) => {
+      const text = hanOnly(line);
+      if (text.length >= 4 && note.includes(text) && !main.includes(text)) lines.push(index + 1);
+    });
+    if (lines.length) {
+      warnings.push({ code: "note_text_in_lines", entry_index: entryIndex, lines, source_pages: pages,
+        message: "诗句文字只出现在版面判定的夹注中" });
+    }
+  });
+  return warnings;
+}
+
+const LAYOUT_LINES_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向它所注的那段正文的 evidence_id，offset 是夹注在那段正文中的物理位置（前面有几个大字）。注码所在诗句以 after 为准；同一句内具体挂在哪个词语之后，由你依注文内容判断。";
+
 export function buildEbookRules() {
   return [
     "1. 不翻译、不改写、不补写原书没有的句子；保留繁体字、异体字、人名和原注。",
@@ -719,7 +803,7 @@ export function buildClassicRetryPrompt(diagnostics) {
     "上一候选存在程序可以确定的问题。请按原规则重新生成同一目标批次的完整 JSON，不得输出解释。",
     "只根据双 OCR 和版面证据修正，不得为满足句数或字数而补造、复制、挪用正文。",
     "若完整作品实际只有四句，应按绝句判断；只有八句且每句字数相符时才能判为律诗。超过固定句数时即使 boundary_state=open 也不得沿用绝句或律诗体裁。证据不足时 form 留空并在 issues 记录，不要用错误体裁强行闭合。",
-    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。",
+    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。note_text_in_lines 表示 lines 中列出的诗句文字只出现在版面判定的夹注（role=note）中：把它移回对应的 notes，lines 只保留 role=main 的大字正文。",
     `机器诊断：${JSON.stringify(safeDiagnostics)}`
   ].join("\n");
 }
@@ -891,6 +975,7 @@ export function buildEbookPrompt(documentTitle, pageBundles, previousEntries, le
     "同一页可能提供两套 OCR。它们不是两篇文本：请逐项比对，以人工校正后的文字为最高优先级，并利用另一套结果补足明显漏字或版面类别。",
     "严格要求：",
     ...buildEbookRules(),
+    ...(options.layout_mode === "lines" ? [LAYOUT_LINES_RULE] : []),
     `9. 本次唯一允许输出的目标页是 ${JSON.stringify(allowedPages)}。context_before 和 context_after 只能判断边界，任何来自这些页的题名、正文、注文都不得输出。程序会逐条检查 source_pages 和 evidence_refs，越界候选会被拒绝。`,
     "10. 每个条目必须列出目标页 OCR 区域的 evidence_refs；不得虚构 ID。source_pages 必须由这些目标证据所在页组成，不能为空。",
     "11. 只有 open_entries 中列出的条目可以 action=continue。目标页末作品未完时，只输出目标页实际出现的部分并设 boundary_state=open；下一批再续接。不要为了凑足绝句或律诗而读取 context_after。",
@@ -1498,6 +1583,7 @@ export class EbookStore {
         throw Object.assign(new Error("候选链后续校订目前只支持 single-pass-v1"), { status: 400 });
       }
       const policy = warningOnlyGenerationPolicy();
+      const layoutMode = normalizeLayoutMode(options.layout_mode);
       const validationMode = policy.validation_mode;
       const maxAttempts = policy.max_attempts;
       if (pipeline === TRI_PASS_PIPELINE && resultIds.length < 2) {
@@ -1565,7 +1651,7 @@ export class EbookStore {
           include_learning_context: options.include_learning_context !== false,
           chunk_size: chunkSize, context_overlap: DEFAULT_CONTEXT_OVERLAP,
           adaptive_single_page_fallback: pipeline !== CLASSIC_POETRY_PIPELINE, pipeline,
-          validation_mode: validationMode, max_attempts: maxAttempts,
+          validation_mode: validationMode, max_attempts: maxAttempts, layout_mode: layoutMode,
           workflow_step_id: workflowStepId || null, manual_prompt: manualPrompt || null,
           base_candidate_run_id: baseCandidateRunId || null },
         input: { document: documentBeforeRun, learning_context: learningContext,
@@ -1589,6 +1675,7 @@ export class EbookStore {
         adaptive_single_page_fallback: pipeline !== CLASSIC_POETRY_PIPELINE,
         validation_mode: validationMode,
         max_attempts: maxAttempts,
+        layout_mode: layoutMode,
         completed_through: resumeAt - 1,
         chunks: resumeAt === start ? [] : (document.generation.chunks || []),
         open_entries: resumeAt === start ? [] : (document.generation.open_entries || []),
@@ -1600,6 +1687,14 @@ export class EbookStore {
       };
 
       const resultMaps = loaded.map(result => new Map(result.pages.map(page => [page.page_number, page])));
+      const layoutMaps = loaded.map(result => layoutMode === "lines" && isLineLevelResult(result)
+        ? new Map(buildBookLayout(result.pages).map(layout => [layout.page_number, layout]))
+        : null);
+      const chunkEvidence = (index, pageNumber, resultId) => {
+        const page = resultMaps[index].get(pageNumber) || { page_number: pageNumber, regions: [] };
+        const layout = layoutMaps[index]?.get(pageNumber);
+        return layout ? layoutPageEvidence(layout, page, resultId) : pageEvidence(page, resultId);
+      };
       const processChunk = async (pageStart, pageEnd, adaptiveDepth = 0) => {
         const contextStart = Math.max(1, pageStart - DEFAULT_CONTEXT_OVERLAP);
         const contextEnd = Math.min(pageCount, pageEnd + DEFAULT_CONTEXT_OVERLAP);
@@ -1610,7 +1705,7 @@ export class EbookStore {
             context_only: pageNumber < pageStart || pageNumber > pageEnd,
             results: resultIds.map((resultId, index) => ({
               result_id: resultId,
-              ...pageEvidence(resultMaps[index].get(pageNumber) || { page_number: pageNumber, regions: [] }, resultId)
+              ...chunkEvidence(index, pageNumber, resultId)
             }))
           });
         }
@@ -1674,7 +1769,7 @@ export class EbookStore {
             { role: "user", content: classic
               ? buildClassicPoetryPrompt(bundles, previousEntries, { manual_prompt: manualPrompt })
               : buildEbookPrompt(project.source?.book_title || project.title, bundles, previousEntries, learningContext,
-                { manual_prompt: manualPrompt, current_entries: inheritedEntries.filter(entry =>
+                { manual_prompt: manualPrompt, layout_mode: layoutMode, current_entries: inheritedEntries.filter(entry =>
                   entry.source_pages.some(page => page >= pageStart && page <= pageEnd)) }) }
           ];
           let best = null;
@@ -1716,6 +1811,10 @@ export class EbookStore {
               validation = (classic ? validateClassicChunk : validateGeneratedChunk)(document, parsed, {
                 pageStart, pageEnd, pageBundles: bundles, openEntryIds
               });
+              if (layoutMode === "lines") {
+                const layoutWarnings = checkLinesAgainstLayout(parsed, bundles);
+                if (layoutWarnings.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...layoutWarnings] };
+              }
             } catch (error) {
               if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
               validation = { ok: true, mode: "warnings", bypassed: true, warnings: error.diagnostics,
