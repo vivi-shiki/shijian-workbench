@@ -41,10 +41,22 @@ function clampOffset(offset, oldLength, newLength) {
   return Math.max(0, Math.min(newLength, Math.round(offset * newLength / Math.max(1, oldLength))));
 }
 
+// R8.2: the block-level OCR reads a big seal as two or so characters per
+// column spread over a tall block (p3 「罡罡/三雨/羅羅/山王」). Such a reading
+// is not text of the book and is never used to repair a column.
+export function isSealReading(region, page) {
+  const columns = String(region?.edited_text ?? region?.raw_text ?? "").split(/[\n/]/u).map(han).filter(Boolean);
+  const height = region?.bbox?.[3];
+  if (columns.length < 2 || !height || !page?.height) return false;
+  const longest = Math.max(...columns.map(column => column.length));
+  return longest <= 2 && height / longest > page.height / 6;
+}
+
 export function repairPageLayout(layout, referencePage) {
   const lines = layout.lines.map(line => ({ ...line }));
   const byId = new Map(lines.map(line => [line.line_id, line]));
-  const stream = han((referencePage?.regions || []).map(region => region.edited_text ?? region.raw_text ?? "").join(""));
+  const stream = han((referencePage?.regions || []).filter(region => !isSealReading(region, referencePage))
+    .map(region => region.edited_text ?? region.raw_text ?? "").join(""));
   const repairs = [];
   const unplaced = [];
   const order = layout.reading_order.map(id => byId.get(id)).filter(line => line && TEXT_ZONES.has(line.zone) && line.text);

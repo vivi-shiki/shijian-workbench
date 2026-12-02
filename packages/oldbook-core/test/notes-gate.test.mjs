@@ -109,3 +109,21 @@ test("notes gate: in lines too, with a second OCR both must read the other chara
   const unread = gateLines(["猧兒閒取練香薰。"], { primary: "猖兒閒取練香薰", secondary: "某某某某" });
   assert.deepEqual(unread.lines, ["猧兒閒取練香薰。"]);
 });
+
+// R8.1 (Vivi, 2026-12-02 09:15): the book's printed forms, checked on the page
+// images, include pairs the general variant table does not hold (略/畧,
+// 膽/胆, 闊/濶, 已/巳). A pair listed for the project is a variant too.
+test("print forms: a listed pair puts the model's form back to what the OCR reads and the book prints", () => {
+  const printPairs = { "略": "畧", "膽": "胆", "已": "巳" };
+  const lines = gateLines(["層層珠箔略聞鶯。"], { primary: "層層珠箔略聞鶯", secondary: "層層珠箔畧聞鶯", printPairs });
+  assert.deepEqual(lines.lines, ["層層珠箔畧聞鶯。"]);
+  const note = gateNote("《後漢書·竇融傳》：口陳肝膽。", { primary: "後漢書竇融傳口陳肝胆", secondary: "後漢書竇融傳口陳肝胆", printPairs });
+  assert.equal(note.text, "《後漢書·竇融傳》：口陳肝胆。");
+});
+
+test("print forms: an unlisted pair, or an OCR reading that is not the printed form, changes nothing", () => {
+  const lines = gateLines(["層層珠箔略聞鶯。"], { primary: "層層珠箔略聞鶯", secondary: "層層珠箔畧聞鶯" });
+  assert.deepEqual(lines.lines, ["層層珠箔略聞鶯。"]);
+  const other = gateLines(["層層珠箔略聞鶯。"], { primary: "層層珠箔略聞鶯", secondary: "層層珠箔略聞鶯", printPairs: { "略": "畧" } });
+  assert.deepEqual(other.lines, ["層層珠箔略聞鶯。"]);
+});

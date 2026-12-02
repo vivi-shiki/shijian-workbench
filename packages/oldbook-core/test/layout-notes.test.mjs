@@ -54,3 +54,12 @@ test("R2.3 every note line is listed exactly once and main lines never are", () 
   assert.equal(new Set(listed).size, listed.length);
   for (const id of listed) assert.equal(layout.lines.find(line => line.line_id === id).zone, "InterlinearNoteZone");
 });
+
+// R8.3 (Vivi, 2026-12-02 09:15): the OCR box of a main column often reaches a
+// little below its last character, so a note printed right after the column
+// starts inside that box. Found on p17, p22 and p39: offset one short.
+test("R8.3 a note starting within the last character cell of its column follows the whole column", () => {
+  const nudge = y => { const page = syntheticPage(); for (const region of page.regions.filter(item => item.id.startsWith("r-nA"))) region.bbox[1] = y; return buildPageLayout(page).notes[0].anchor_offset; };
+  assert.equal(nudge(719), 7, "0.65 of a character into the box: after the seventh character");
+  assert.equal(nudge(659), 6, "1.5 characters into the box: a character of the column still follows");
+});

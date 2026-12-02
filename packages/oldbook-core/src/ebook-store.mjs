@@ -10,7 +10,7 @@ import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
 import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
 import { entryMainText, findBoundaryGaps, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
-import { repairBookLayouts } from "./ocr-repair.mjs";
+import { isSealReading, repairBookLayouts } from "./ocr-repair.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
 import {
   buildAnnotationReviewPrompt,
@@ -779,6 +779,19 @@ export function stitchPageNotes(pageBundles) {
     }
   }
   return pageBundles;
+}
+
+// R8.2: a page scanned sideways (wider than tall) in a book of vertical
+// columns is a cover, a library card or a stamp page, not text of the book.
+export function withoutSealReadings(page) {
+  const regions = (page?.regions || []).filter(region => !isSealReading(region, page));
+  return regions.length === (page?.regions || []).length ? page : { ...page, regions };
+}
+
+export function isNonTextPage(page) {
+  const width = Number(page?.width);
+  const height = Number(page?.height);
+  return Number.isFinite(width) && Number.isFinite(height) && height > 0 && width / height > 1.2;
 }
 
 export function attachLayoutPositions(payload, pageBundles) {
@@ -2090,8 +2103,9 @@ export class EbookStore {
         : null);
       const chunkEvidence = (index, pageNumber, resultId) => {
         const page = resultMaps[index].get(pageNumber) || { page_number: pageNumber, regions: [] };
+        if (isNonTextPage(page)) return { page_number: pageNumber, volume: page.volume || null, source_page: page.source_page || pageNumber, regions: [], non_text_page: true };
         const layout = layoutMaps[index]?.get(pageNumber);
-        return layout ? layoutPageEvidence(layout, page, resultId) : pageEvidence(page, resultId);
+        return layout ? layoutPageEvidence(layout, page, resultId) : pageEvidence(withoutSealReadings(page), resultId);
       };
       // Edit gate inputs: line-level OCR main text, the other OCR, and (when the
       // project has one) the reference edition with a learned script map.
@@ -2101,8 +2115,10 @@ export class EbookStore {
       const gateScriptMap = gateMode === "off" ? {} : (await readOptionalJson("references/script-map.json")) || {};
       const gateInverse = inverseScriptMap(gateScriptMap);
       // Variant forms this book prints, checked on the page images (R7.2), e.g.
-      // { "chars": "曽擕増厠内户絶呉横" }. Without the file no variant is changed.
-      const gatePrintForms = gateMode === "off" ? "" : String((await readOptionalJson("references/print-forms.json"))?.chars || "");
+      // { "chars": "呉横絶…", "pairs": { "略": "畧" } }. Without the file no variant is changed.
+      const printFormsFile = gateMode === "off" ? null : await readOptionalJson("references/print-forms.json");
+      const gatePrintForms = String(printFormsFile?.chars || "");
+      const gatePrintPairs = printFormsFile?.pairs && typeof printFormsFile.pairs === "object" ? printFormsFile.pairs : {};
       const toSimplified = text => [...String(text || "")].map(char => gateInverse[char] || char).join("");
       const primaryIndex = Math.max(0, loaded.findIndex(result => isLineLevelResult(result)));
       const pageText = (index, pageNumber, mainOnly) => {
@@ -2124,11 +2140,11 @@ export class EbookStore {
             lines: (entry.lines || []).map(toSimplified) }, gateReference, { limit: 1 })[0];
           return best && best.score >= 0.5 ? best.text : "";
         },
-        scriptMap: gateScriptMap, printForms: gatePrintForms, mode: gateMode
+        scriptMap: gateScriptMap, printForms: gatePrintForms, printPairs: gatePrintPairs, mode: gateMode
       });
       // Main-text completeness uses the line-level OCR layout in every layout mode.
       const completenessLayouts = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
-        .map(layout => [layout.page_number, layoutMainLines(layout)]));
+        .map(layout => [layout.page_number, isNonTextPage(resultMaps[primaryIndex].get(layout.page_number)) ? [] : layoutMainLines(layout)]));
       const missingMainText = (parsed, pageStart, pageEnd) => findMissingMainText({
         pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
         mainLinesByPage: completenessLayouts,
@@ -2137,7 +2153,7 @@ export class EbookStore {
           .map(entryMainText).join("|")
       });
       const completenessNotes = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
-        .map(layout => [layout.page_number, layoutNoteTexts(layout)]));
+        .map(layout => [layout.page_number, isNonTextPage(resultMaps[primaryIndex].get(layout.page_number)) ? [] : layoutNoteTexts(layout)]));
       const missingNoteText = (parsed, pageStart, pageEnd) => findMissingNoteText({
         pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
         notesByPage: completenessNotes,
