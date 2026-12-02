@@ -42,3 +42,18 @@ test("R15 Node fetch's own header and body timeouts count as request timeouts", 
 test("R15 the default request timeout leaves time for 16k thinking and a 16k answer", () => {
   assert.ok(siliconFlowGenerationConfig({}).timeout_ms >= 900_000);
 });
+
+// R15.1 (2026-12-03): the lines-v8 run stopped at p36-40 on one empty answer
+// (the stream ended with thinking only). An empty answer is retried like a
+// busy server, and the error says how the answer ended.
+test("R15.1 an empty answer is retried, not fatal", async () => {
+  const { siliconFlowRequest } = await import("../src/ebook-store.mjs");
+  const stream = text => new Response(`data: ${JSON.stringify({ choices: [{ delta: text ? { content: text } : { reasoning_content: "想" }, finish_reason: text ? "stop" : "length" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  const answers = [stream(""), stream("{\"entries\":[]}")];
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => answers.shift();
+  try {
+    const result = await siliconFlowRequest({ apiKey: "k", baseUrl: "http://x", model: "m", messages: [], generation: { enable_thinking: false, thinking_budget: null, max_tokens: 100, timeout_ms: 1000 }, retryDelayMs: 0 });
+    assert.equal(result.content, "{\"entries\":[]}");
+  } finally { globalThis.fetch = original; }
+});
