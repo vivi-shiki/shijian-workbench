@@ -1406,12 +1406,14 @@ function envPositiveInt(value) {
   return Number.isInteger(number) && number > 0 ? number : null;
 }
 
-const MIN_ANSWER_TOKENS = 4096;
+// R14: the answer for a 5-page chunk needs up to ~15k tokens; thinking used
+// to take the whole budget and leave the answer short (pages lost at the end).
+const MIN_ANSWER_TOKENS = 16384;
 
 export function siliconFlowGenerationConfig(env = process.env) {
   const enableThinking = envFlag(env.SILICONFLOW_ENABLE_THINKING, true);
-  const thinkingBudget = enableThinking ? envPositiveInt(env.SILICONFLOW_THINKING_BUDGET) || 8192 : null;
-  const requested = envPositiveInt(env.SILICONFLOW_MAX_TOKENS) || (enableThinking ? 16384 : 8192);
+  const thinkingBudget = enableThinking ? envPositiveInt(env.SILICONFLOW_THINKING_BUDGET) || 16384 : null;
+  const requested = envPositiveInt(env.SILICONFLOW_MAX_TOKENS) || (enableThinking ? 32768 : 8192);
   const maxTokens = enableThinking ? Math.max(requested, thinkingBudget + MIN_ANSWER_TOKENS) : Math.max(1024, requested);
   const timeoutMs = envPositiveInt(env.SILICONFLOW_TIMEOUT_MS) || DEFAULT_REQUEST_TIMEOUT_MS;
   return { enable_thinking: enableThinking, thinking_budget: thinkingBudget, max_tokens: maxTokens, timeout_ms: timeoutMs };
