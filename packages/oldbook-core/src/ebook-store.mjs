@@ -9,6 +9,7 @@ import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
 import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
+import { dropUnprintedRepeats } from "./duplicate-runs.mjs";
 import { entryMainText, findBoundaryGaps, findEmptyTargetPages, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
 import { isSealReading, repairBookLayouts } from "./ocr-repair.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
@@ -62,7 +63,7 @@ export function warningOnlyGenerationPolicy(env = process.env) {
 export const RETRYABLE_DIAGNOSTIC_CODES = Object.freeze([
   "regulated_verse_line_width", "regulated_verse_line_count", "missing_line_punctuation",
   "title_matches_first_line", "duplicate_line", "continuation_overlap", "context_leak", "invalid_candidate",
-  "note_text_in_lines", "main_text_missing", "note_text_missing", "chunk_boundary_text_missing"
+  "note_text_in_lines", "main_text_missing", "note_text_missing", "chunk_boundary_text_missing", "duplicate_line_run"
 ]);
 
 export function retryableDiagnostics(warnings) {
@@ -2356,6 +2357,14 @@ export class EbookStore {
               accepted = vetoed.payload;
               acceptedValidation = { ...acceptedValidation,
                 warnings: [...(acceptedValidation.warnings || []), ...vetoed.warnings] };
+            }
+          }
+          if (accepted && !classic) {
+            const deduped = dropUnprintedRepeats(accepted, completenessLayouts);
+            if (deduped.warnings.length) {
+              accepted = deduped.payload;
+              acceptedValidation = { ...acceptedValidation,
+                warnings: [...(acceptedValidation.warnings || []), ...deduped.warnings] };
             }
           }
         }
