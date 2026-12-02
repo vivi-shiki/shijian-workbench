@@ -1422,15 +1422,49 @@ export function siliconFlowGenerationConfig(env = process.env) {
 // With thinking on, a 5-page chunk often spends the whole thinking budget and
 // takes 3-5 minutes; 180 s cut such chunks off. A request that still times out
 // is tried once more, then the chunk is split into smaller ones by the caller.
-const DEFAULT_REQUEST_TIMEOUT_MS = 480_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 900_000; // R15: 16k thinking plus a 16k answer
+
 const TIMEOUT_ATTEMPTS = 2;
 
-function isTimeout(error) {
-  return error?.name === "TimeoutError" || error?.name === "AbortError" || /timeout|timed out/iu.test(String(error?.message || ""));
+const FETCH_TIMEOUT_CODES = new Set(["UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT"]);
+
+export function isRequestTimeout(error) {
+  return error?.name === "TimeoutError" || error?.name === "AbortError" || /timeout|timed out/iu.test(String(error?.message || "")) ||
+    FETCH_TIMEOUT_CODES.has(error?.cause?.code) || FETCH_TIMEOUT_CODES.has(error?.code);
+}
+
+const isTimeout = isRequestTimeout;
+
+// R15: reads a chat completion, streamed (server-sent events) or plain JSON.
+export async function readChatCompletion(response) {
+  const type = String(response.headers?.get?.("content-type") || "");
+  if (!type.includes("event-stream")) {
+    const body = await response.json().catch(() => ({}));
+    return { content: body.choices?.[0]?.message?.content ?? "", usage: body.usage || null, finish_reason: body.choices?.[0]?.finish_reason ?? null };
+  }
+  const text = await response.text();
+  let content = "";
+  let usage = null;
+  let finish = null;
+  for (const line of text.split(/\r?\n/u)) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    let event;
+    try { event = JSON.parse(data); } catch { continue; }
+    const choice = event.choices?.[0];
+    if (choice?.delta?.content) content += choice.delta.content;
+    if (choice?.finish_reason) finish = choice.finish_reason;
+    if (event.usage) usage = event.usage;
+  }
+  return { content, usage, finish_reason: finish };
 }
 
 export function buildSiliconFlowRequestVariants({ model, messages, max_tokens: maxTokens, enable_thinking: enableThinking = false, thinking_budget: thinkingBudget = null }) {
-  const common = { model, messages, temperature: 0.1, max_tokens: maxTokens, enable_thinking: Boolean(enableThinking) };
+  // R15: streamed, so the response headers arrive at once even when the model
+  // thinks for many minutes (Node's fetch gives up on headers after 300 s).
+  const common = { model, messages, temperature: 0.1, max_tokens: maxTokens, enable_thinking: Boolean(enableThinking),
+    stream: true, stream_options: { include_usage: true } };
   if (enableThinking && thinkingBudget) common.thinking_budget = thinkingBudget;
   return [{ ...common, response_format: { type: "json_object" } }, common];
 }
@@ -1452,12 +1486,12 @@ async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens,
           body: JSON.stringify(variants[variantIndex]),
           signal: AbortSignal.timeout(generation.timeout_ms || DEFAULT_REQUEST_TIMEOUT_MS)
         });
-        const body = await response.json().catch(() => ({}));
         if (response.ok) {
-          const content = body.choices?.[0]?.message?.content;
+          const { content, usage } = await readChatCompletion(response);
           if (!content) throw Object.assign(new Error("硅基流动响应中没有 message.content"), { status: 502 });
-          return { content, usage: body.usage || null };
+          return { content, usage };
         }
+        const body = await response.json().catch(() => ({}));
         const message = body.message || body.error?.message || `SiliconFlow HTTP ${response.status}`;
         const error = Object.assign(new Error(message), { status: response.status });
         if (response.status === 400 && variantIndex === 0) { lastError = error; break; }

@@ -56,7 +56,7 @@ test("R1.1 run manifests can record the effective generation config", () => {
 });
 
 test("request timeout defaults to 480 s and is configurable", () => {
-  assert.equal(siliconFlowGenerationConfig({}).timeout_ms, 480000);
+  assert.equal(siliconFlowGenerationConfig({}).timeout_ms, 900000, "R15 (supersedes 480 s)");
   assert.equal(siliconFlowGenerationConfig({ SILICONFLOW_TIMEOUT_MS: "600000" }).timeout_ms, 600000);
-  assert.equal(siliconFlowGenerationConfig({ SILICONFLOW_TIMEOUT_MS: "abc" }).timeout_ms, 480000);
+  assert.equal(siliconFlowGenerationConfig({ SILICONFLOW_TIMEOUT_MS: "abc" }).timeout_ms, 900000);
 });
