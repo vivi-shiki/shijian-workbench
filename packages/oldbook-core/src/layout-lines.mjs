@@ -6,8 +6,40 @@ import { parseVariantNote } from "./philology-rules.mjs";
 export const LAYOUT_VERSION = "layout-lines-v1";
 
 const CJK = /[\p{Script=Han}]/u;
-const BANXIN_EDGE_RATIO = 0.05;
-const NOISE_CONFIDENCE = 0.3;
+
+// R9.1: every geometric threshold of the layout layer, in one place. The
+// defaults are the values tuned on 疑雨集注 pages 1–42; a book profile may
+// override any of them (see resolveLayoutProfile).
+export const DEFAULT_LAYOUT_PROFILE = Object.freeze({
+  banxin_edge_ratio: 0.05,      // 版心 within this share of the page width from either edge
+  noise_confidence: 0.3,        // short lines below this OCR confidence are noise
+  stamp_aspect: 0.8,            // a line lower than this × its width is a horizontal stamp
+  min_size_ratio: 1.25,         // main/note width ratio needed to trust a page's own size split
+  mixed_width_ratio: 2.2,       // wider than this × the median width = a block, not a line
+  grid_merge: 0.5,              // × main width: line centers this close share a column
+  pitch_spread: 1.5,            // × smallest column gap: gaps counted in the column pitch
+  default_pitch: 1.1,           // × main width when a page has a single column
+  column_reach: 0.6,            // × pitch: a line this close to a column belongs to it
+  default_main_width: 100,      // px, when no main width can be measured
+  band_overlap: 0.5,            // vertical overlap that puts two lines side by side
+  last_cell_overlap: 0.75,      // R8.3: a note starting in the last character cell follows the column
+  min_term_length: 2,           // shortest candidate glossed word
+  half_max_width: 0.92,         // × main width: narrower "large" lines may be a note half
+  half_top_tolerance: 0.05,     // × height: note halves start at the same top
+  half_height_tolerance: 0.15,  // × height: note halves have the same height
+  half_max_gap: 0.5,            // × note width: largest gap between note halves
+  half_max_overlap: 0.6         // × narrower width: largest overlap between note halves
+});
+
+export function resolveLayoutProfile(profile = {}) {
+  const resolved = { ...DEFAULT_LAYOUT_PROFILE };
+  for (const [key, value] of Object.entries(profile || {})) {
+    if (!(key in DEFAULT_LAYOUT_PROFILE)) throw new Error(`未知的版面配置项：${key}`);
+    if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`版面配置项 ${key} 必须是数字`);
+    resolved[key] = value;
+  }
+  return resolved;
+}
 
 function median(values) {
   const ordered = values.filter(Number.isFinite).sort((a, b) => a - b);
@@ -34,17 +66,17 @@ function geometry(region, index) {
   };
 }
 
-function isNoise(item) {
+function isNoise(item, profile) {
   const han = [...item.text].filter(char => CJK.test(char)).length;
   if (!item.text) return true;
   if (han === 0) return true;
-  if (han >= 2 && item.h > 0 && item.h < item.w * 0.8) return true; // horizontal stamp or watermark on a vertical page
-  return item.conf !== null && item.conf < NOISE_CONFIDENCE && item.text.length <= 2;
+  if (han >= 2 && item.h > 0 && item.h < item.w * profile.stamp_aspect) return true; // horizontal stamp or watermark on a vertical page
+  return item.conf !== null && item.conf < profile.noise_confidence && item.text.length <= 2;
 }
 
-function isBanxin(item, pageWidth) {
+function isBanxin(item, pageWidth, profile) {
   if (!pageWidth) return false;
-  return item.cx < pageWidth * BANXIN_EDGE_RATIO || item.cx > pageWidth * (1 - BANXIN_EDGE_RATIO);
+  return item.cx < pageWidth * profile.banxin_edge_ratio || item.cx > pageWidth * (1 - profile.banxin_edge_ratio);
 }
 
 // One-dimensional two-means split (Otsu on widths). Returns the threshold
@@ -68,14 +100,13 @@ export function splitWidths(widths) {
   return best;
 }
 
-const MIN_SIZE_RATIO = 1.25;
-const MIXED_WIDTH_RATIO = 2.2;
 
 // Splits one page's text lines into large (main) and small (note) by width.
 // A page whose widths do not form two clearly separated groups is marked
 // uncertain; with a book-level reference its lines are matched to the nearer
 // reference width, otherwise their size stays null.
 export function classifySizes(items, options = {}) {
+  const profile = resolveLayoutProfile(options.profile);
   const sizes = new Map();
   const typical = median(items.map(item => item.w));
   if (options.blockLevel) {
@@ -84,11 +115,11 @@ export function classifySizes(items, options = {}) {
   }
   const lineItems = [];
   for (const item of items) {
-    if (typical && item.w > typical * MIXED_WIDTH_RATIO) sizes.set(item, "mixed");
+    if (typical && item.w > typical * profile.mixed_width_ratio) sizes.set(item, "mixed");
     else lineItems.push(item);
   }
   const split = splitWidths(lineItems.map(item => item.w));
-  if (split && split.large_mean / split.small_mean >= MIN_SIZE_RATIO) {
+  if (split && split.large_mean / split.small_mean >= profile.min_size_ratio) {
     for (const item of lineItems) sizes.set(item, item.w >= split.threshold ? "large" : "small");
     return { threshold: round2(split.threshold), main_width: split.large_mean, note_width: split.small_mean,
       uncertain: false, source: "page", sizes };
@@ -105,19 +136,19 @@ export function classifySizes(items, options = {}) {
     uncertain: true, source: null, sizes };
 }
 
-function buildGrid(items, sizes, mainWidth) {
+function buildGrid(items, sizes, mainWidth, profile) {
   const centers = [];
   const anchors = items.filter(item => sizes.get(item) === "large");
   const gridItems = anchors.length ? anchors : items.filter(item => sizes.get(item) !== "small");
   for (const item of [...gridItems].sort((a, b) => b.cx - a.cx)) {
-    const near = centers.find(center => Math.abs(center.cx - item.cx) <= mainWidth * 0.5);
+    const near = centers.find(center => Math.abs(center.cx - item.cx) <= mainWidth * profile.grid_merge);
     if (near) { near.sum += item.cx; near.count += 1; near.cx = near.sum / near.count; }
     else centers.push({ cx: item.cx, sum: item.cx, count: 1 });
   }
   let grid = centers.map(center => center.cx).sort((a, b) => b - a);
   const diffs = grid.slice(1).map((cx, index) => grid[index] - cx);
   const smallest = Math.min(...diffs);
-  const pitch = diffs.length ? median(diffs.filter(diff => diff < smallest * 1.5)) : mainWidth * 1.1;
+  const pitch = diffs.length ? median(diffs.filter(diff => diff < smallest * profile.pitch_spread)) : mainWidth * profile.default_pitch;
   const filled = [];
   for (let index = 0; index < grid.length; index += 1) {
     filled.push(grid[index]);
@@ -128,7 +159,7 @@ function buildGrid(items, sizes, mainWidth) {
     }
   }
   grid = filled;
-  const reach = pitch * 0.6;
+  const reach = pitch * profile.column_reach;
   for (let guard = 0; guard < 40 && items.length; guard += 1) {
     const stray = items.find(item => !grid.some(cx => Math.abs(cx - item.cx) <= reach));
     if (!stray) break;
@@ -155,12 +186,12 @@ function verticalOverlap(a, b) {
 
 // Orders the items of one column top to bottom; items that sit side by side
 // (double-line notes) are read right column first.
-export function orderColumn(columnItems, sizeOf = () => null) {
+export function orderColumn(columnItems, sizeOf = () => null, bandOverlap = DEFAULT_LAYOUT_PROFILE.band_overlap) {
   const sorted = [...columnItems].sort((a, b) => a.y - b.y || b.cx - a.cx);
   const bands = [];
   for (const item of sorted) {
     const band = bands.find(candidate => candidate.items.some(other =>
-      sizeOf(other) === sizeOf(item) && verticalOverlap(other, item) >= 0.5));
+      sizeOf(other) === sizeOf(item) && verticalOverlap(other, item) >= bandOverlap));
     if (band) band.items.push(item);
     else bands.push({ y: item.y, items: [item] });
   }
@@ -170,21 +201,19 @@ export function orderColumn(columnItems, sizeOf = () => null) {
 // Characters of the anchor line that stand above the note, estimated from the
 // anchor's height per character. Notes that start in a later column follow
 // the whole anchor line.
-const LAST_CELL_OVERLAP = 0.75;
-
-function anchorOffset(anchor, noteItem, noteLine, anchorLine) {
+function anchorOffset(anchor, noteItem, noteLine, anchorLine, profile) {
   const length = [...anchor.text].length;
   if (!length) return 0;
   if (noteLine.col !== anchorLine.col) return length;
   const perChar = anchor.h / length;
   // R8.3: the OCR box reaches a little below the last character; a note that
   // starts inside the last character cell follows the whole column.
-  if (noteItem.y >= anchor.y + anchor.h - perChar * LAST_CELL_OVERLAP) return length;
+  if (noteItem.y >= anchor.y + anchor.h - perChar * profile.last_cell_overlap) return length;
   const raw = Math.round((noteItem.y - anchor.y) / Math.max(1, perChar));
   return Math.max(0, Math.min(length, raw));
 }
 
-function groupNotes(sequence, pageNumber) {
+function groupNotes(sequence, pageNumber, profile) {
   const notes = [];
   let anchor = null;
   let open = null;
@@ -200,7 +229,7 @@ function groupNotes(sequence, pageNumber) {
         note_id: `p${pad(pageNumber)}:n${String(notes.length + 1).padStart(2, "0")}`,
         line_ids: [line.line_id], parts: [line.text], cols: [line.col],
         anchor_line_id: anchor ? anchor.line.line_id : null,
-        anchor_offset: anchor ? anchorOffset(anchor.item, item, line, anchor.line) : null,
+        anchor_offset: anchor ? anchorOffset(anchor.item, item, line, anchor.line, profile) : null,
         continues_from_previous_page: !anchor
       };
       notes.push(open);
@@ -211,18 +240,17 @@ function groupNotes(sequence, pageNumber) {
       open = null;
     }
   }
-  return attachCandidateTerms(
+  return attachCandidateTerms(profile,
     notes.map(({ parts, cols, ...note }) => ({ ...note, text: parts.join(""), cross_column: cols.length > 1 })),
     sequence);
 }
 
-const MIN_TERM_LENGTH = 2;
 
 // Proposes the word each note glosses: a stretch of at least two characters
 // the note shares with nearby main text (between the previous and the next
 // note, before or after it). When a note names several words, the one it
 // names first wins. The model confirms or corrects this hint.
-function attachCandidateTerms(notes, sequence) {
+function attachCandidateTerms(profile, notes, sequence) {
   const stream = [];
   const lineStart = new Map();
   for (const { line } of sequence) {
@@ -258,13 +286,13 @@ function attachCandidateTerms(notes, sequence) {
       }
     }
     const text = Array.from(note.text);
-    for (let start = 0; start + MIN_TERM_LENGTH <= text.length; start += 1) {
+    for (let start = 0; start + profile.min_term_length <= text.length; start += 1) {
       let best = null;
       for (let at = 0; at < window.length; at += 1) {
         let length = 0;
         while (start + length < text.length && at + length < window.length &&
           window[at + length].char === text[start + length] && window[at + length].line_id === window[at].line_id) length += 1;
-        if (length < MIN_TERM_LENGTH) continue;
+        if (length < profile.min_term_length) continue;
         const distance = Math.abs(from + at - points[index]);
         if (!best || length > best.length || (length === best.length && distance < best.distance)) best = { at, length, distance };
       }
@@ -285,34 +313,36 @@ function pad(number) {
 // top and height. When one half came out a little wider and landed on the
 // main side of the width split, a narrower-than-main block flush against a
 // small block of the same top and height is that note's other half.
-function pairNoteHalves(items, sizing) {
+function pairNoteHalves(items, sizing, profile) {
   if (!sizing.main_width || !sizing.note_width) return;
   const small = items.filter(item => sizing.sizes.get(item) === "small");
   for (const item of items) {
-    if (sizing.sizes.get(item) !== "large" || item.w >= sizing.main_width * 0.92) continue;
+    if (sizing.sizes.get(item) !== "large" || item.w >= sizing.main_width * profile.half_max_width) continue;
     const partner = small.find(other => {
       const tall = Math.max(item.h, other.h);
       const gap = Math.max(other.x - (item.x + item.w), item.x - (other.x + other.w));
-      return Math.abs(other.y - item.y) <= tall * 0.05 && Math.abs(other.h - item.h) <= tall * 0.15 &&
-        gap <= sizing.note_width * 0.5 && gap >= -Math.min(item.w, other.w) * 0.6;
+      return Math.abs(other.y - item.y) <= tall * profile.half_top_tolerance &&
+        Math.abs(other.h - item.h) <= tall * profile.half_height_tolerance &&
+        gap <= sizing.note_width * profile.half_max_gap && gap >= -Math.min(item.w, other.w) * profile.half_max_overlap;
     });
     if (partner) sizing.sizes.set(item, "small");
   }
 }
 
 export function buildPageLayout(page, options = {}) {
+  const profile = resolveLayoutProfile(options.profile);
   const pageNumber = Number(page?.page_number) || 0;
   const pageWidth = Number(page?.width) || 0;
   const items = (Array.isArray(page?.regions) ? page.regions : []).map(geometry);
   const zones = new Map();
   for (const item of items) {
-    if (isNoise(item)) zones.set(item, "NoiseZone");
-    else if (isBanxin(item, pageWidth)) zones.set(item, "BanxinZone");
+    if (isNoise(item, profile)) zones.set(item, "NoiseZone");
+    else if (isBanxin(item, pageWidth, profile)) zones.set(item, "BanxinZone");
   }
   const textItems = items.filter(item => !zones.has(item));
   const sizing = classifySizes(textItems, options);
-  pairNoteHalves(textItems, sizing);
-  const { grid, pitch } = buildGrid(textItems, sizing.sizes, sizing.main_width || 100);
+  pairNoteHalves(textItems, sizing, profile);
+  const { grid, pitch } = buildGrid(textItems, sizing.sizes, sizing.main_width || profile.default_main_width, profile);
   const columnIndex = new Map(textItems.map(item => [item, nearestColumn(grid, item.cx)]));
   const occupied = [...new Set(columnIndex.values())].filter(index => index >= 0).sort((a, b) => a - b);
   const colNumber = new Map(occupied.map((gridIndex, rank) => [gridIndex, rank + 1]));
@@ -340,13 +370,13 @@ export function buildPageLayout(page, options = {}) {
   const readingOrder = [];
   for (const gridIndex of occupied) {
     const columnItems = textItems.filter(item => columnIndex.get(item) === gridIndex);
-    for (const band of orderColumn(columnItems, item => sizing.sizes.get(item))) {
+    for (const band of orderColumn(columnItems, item => sizing.sizes.get(item), profile.band_overlap)) {
       for (const item of band) readingOrder.push(lineFor.get(item).line_id);
     }
   }
 
   const itemFor = new Map([...lineFor].map(([item, line]) => [line.line_id, item]));
-  const notes = groupNotes(readingOrder.map(id => ({ line: lines.find(line => line.line_id === id), item: itemFor.get(id) })), pageNumber);
+  const notes = groupNotes(readingOrder.map(id => ({ line: lines.find(line => line.line_id === id), item: itemFor.get(id) })), pageNumber, profile);
 
   return {
     layout_version: LAYOUT_VERSION,
