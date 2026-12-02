@@ -8,6 +8,10 @@ import { foldVariants } from "./variant-chars.mjs";
 
 const isHan = char => /\p{Script=Han}/u.test(char);
 const sameCharacter = (a, b) => a !== b && foldVariants(a) === foldVariants(b);
+// Pairs both OCRs confuse in this kind of print (日 tall, 曰 wide): the OCR is
+// no evidence against the model here, so the gate leaves them alone.
+const OCR_UNRELIABLE = new Set(["日曰", "曰日"]);
+const unreliable = (a, b) => OCR_UNRELIABLE.has(a + b);
 
 // OLDBOOK_EDIT_GATE: revert (default, R7.1) puts back what the OCR reads;
 // report only warns; off skips the gate.
@@ -81,7 +85,7 @@ export function alignLocal(query, target, equal = (a, b) => a === b) {
 // lines: the model's lines for one entry. primary: PP-OCR main text of the
 // entry's pages. secondary: the other OCR's text. reference: reference-edition
 // text (may be another script), scriptMap: learnScriptMap output.
-export function gateLines(lines, { primary = "", secondary = "", reference = "", scriptMap = {}, minAligned = 0.6 } = {}) {
+export function gateLines(lines, { primary = "", secondary = "", reference = "", scriptMap = {}, printForms = "", minAligned = 0.6 } = {}) {
   const model = [...hanOnly(lines.join(""))];
   if (!model.length || !primary) return { lines, reverts: [] };
   const p = [...hanOnly(primary)];
@@ -99,15 +103,21 @@ export function gateLines(lines, { primary = "", secondary = "", reference = "",
     const vj = toV.mapping[index] ?? -1;
     // R7.2: the two OCRs give two forms of one character; the block-level OCR
     // keeps the book's form, the model wrote the standard one.
-    if (pj >= 0 && p[pj] === char && vj >= 0 && sameCharacter(v[vj], char)) {
+    if (pj >= 0 && p[pj] === char && vj >= 0 && printForms.includes(v[vj]) && sameCharacter(v[vj], char)) {
       fixed[index] = v[vj];
       reverts.push({ index, kind: "variant", from: char, to: v[vj], secondary: v[vj], reference: null });
       return;
     }
     if (pj < 0 || p[pj] === char) return;
+    // Only an isolated change inside agreeing text is evidence of an edit; a run
+    // of differences means the alignment landed on other text (a seal, a note).
+    const agrees = at => { const j = toP.mapping[at]; return j >= 0 && p[j] === model[at]; };
+    if (!agrees(index - 1) || !agrees(index + 1) || unreliable(char, p[pj])) return;
     const rj = toR.mapping[index] ?? -1;
     if (vj >= 0 && v[vj] === char) return;
     if (rj >= 0 && refEqual(char, r[rj])) return;
+    // With a second OCR, both must read the other character (R7.1).
+    if (v.length && !(vj >= 0 && v[vj] === p[pj])) return;
     fixed[index] = p[pj];
     reverts.push({ index, kind: "substitution", from: char, to: p[pj], secondary: vj >= 0 ? v[vj] : null, reference: rj >= 0 ? r[rj] : null });
   });
@@ -176,7 +186,7 @@ function tidyNote(text) {
 // the model supplied: they are reported, not taken out.
 export const MAX_REMOVED_RUN = 8;
 
-export function gateNote(text, { primary = "", secondary = "", minAligned = 0.5 } = {}) {
+export function gateNote(text, { primary = "", secondary = "", printForms = "", minAligned = 0.5 } = {}) {
   const model = [...hanOnly(text)];
   if (!model.length) return { text, edits: [] };
   const p = [...hanOnly(primary)];
@@ -192,30 +202,45 @@ export function gateNote(text, { primary = "", secondary = "", minAligned = 0.5 
   const fixed = [...model];
   const removed = new Set();
   const edits = [];
-  const inserted = [];
+  const ocrAt = (mapping, source, index) => (mapping && mapping[index] >= 0 ? source[mapping[index]] : null);
+  const pcs = model.map((_, index) => ocrAt(toP, p, index));
+  const vcs = model.map((_, index) => ocrAt(toV, v, index));
+  // A character "agrees" when either OCR reads it the same at that place.
+  const agrees = index => index >= 0 && index < model.length && (model[index] === pcs[index] || model[index] === vcs[index]);
   model.forEach((char, index) => {
-    const pc = toP && toP[index] >= 0 ? p[toP[index]] : null;
-    const vc = toV && toV[index] >= 0 ? v[toV[index]] : null;
-    if (pc == null && vc == null) { inserted.push(index); return; }
-    if (char !== pc && char !== vc) {
-      const ocr = pc ?? vc;
-      fixed[index] = ocr;
-      edits.push({ kind: "substitution", index, model: char, ocr });
+    const pc = pcs[index];
+    const vc = vcs[index];
+    if (pc == null && vc == null) return;
+    // Only an isolated change inside agreeing text is evidence of an edit.
+    // Both OCRs must read the other character: one OCR alone misreads too often.
+    if (pc != null && pc === vc && char !== pc && agrees(index - 1) && agrees(index + 1) && !unreliable(char, pc)) {
+      fixed[index] = pc;
+      edits.push({ kind: "substitution", index, model: char, ocr: pc });
     }
-    if (fixed[index] === pc && vc && sameCharacter(vc, fixed[index])) {
+    if (fixed[index] === pc && vc && printForms.includes(vc) && sameCharacter(vc, fixed[index])) {
       edits.push({ kind: "variant", index, model: fixed[index], ocr: vc });
       fixed[index] = vc;
     }
   });
-  // Group added characters into runs.
-  for (let k = 0; k < inserted.length;) {
-    let end = k;
-    while (end + 1 < inserted.length && inserted[end + 1] === inserted[end] + 1) end += 1;
-    const run = inserted.slice(k, end + 1);
-    const kept = run.length < 2 || run.length > MAX_REMOVED_RUN;
-    if (!kept) run.forEach(index => removed.add(index));
-    edits.push({ kind: "insertion", index: run[0], model: run.map(index => model[index]).join(""), ocr: "", kept });
-    k = end + 1;
+  // Which Han characters the model put inside 《…》: a title the model supplied
+  // sits there; other added text may be what the OCR missed and is kept.
+  const inTitleMarks = new Set();
+  { let depth = 0; let at = 0;
+    for (const char of String(text)) {
+      if (char === "《") depth += 1; else if (char === "》") depth = Math.max(0, depth - 1);
+      else if (isHan(char)) { if (depth) inTitleMarks.add(at); at += 1; } } }
+  // Runs of characters neither OCR has, inside agreeing text on both sides.
+  for (let start = 0; start < model.length;) {
+    if (pcs[start] != null || vcs[start] != null) { start += 1; continue; }
+    let end = start;
+    while (end + 1 < model.length && pcs[end + 1] == null && vcs[end + 1] == null) end += 1;
+    if (agrees(start - 1) && agrees(end + 1)) {
+      const length = end - start + 1;
+      const kept = length < 2 || length > MAX_REMOVED_RUN || !inTitleMarks.has(start) || !inTitleMarks.has(end);
+      if (!kept) for (let index = start; index <= end; index += 1) removed.add(index);
+      edits.push({ kind: "insertion", index: start, model: model.slice(start, end + 1).join(""), ocr: "", kept });
+    }
+    start = end + 1;
   }
   edits.sort((a, b) => a.index - b.index);
   if (!edits.some(edit => !edit.kept)) return { text, edits };
@@ -233,14 +258,14 @@ export function gateNote(text, { primary = "", secondary = "", minAligned = 0.5 
 // character. Lines are checked against main-text OCR (primaryFor/secondaryFor),
 // notes against the whole page OCR (notePrimaryFor/noteSecondaryFor).
 export function gateEntries(entries, { primaryFor, secondaryFor, notePrimaryFor = null, noteSecondaryFor = null,
-  findReference = () => "", scriptMap = {}, mode = "report" } = {}) {
+  findReference = () => "", scriptMap = {}, printForms = "", mode = "report" } = {}) {
   const warnings = [];
   (Array.isArray(entries) ? entries : []).forEach((entry, entryIndex) => {
     const pages = (entry?.source_pages || []).map(Number);
     if (Array.isArray(entry?.lines) && entry.lines.length) {
       const result = gateLines(entry.lines, {
         primary: pages.map(primaryFor).join(""), secondary: pages.map(secondaryFor).join(""),
-        reference: findReference(entry) || "", scriptMap
+        reference: findReference(entry) || "", scriptMap, printForms
       });
       if (result.reverts.length) {
         if (mode === "revert") entry.lines = result.lines;
@@ -255,7 +280,7 @@ export function gateEntries(entries, { primaryFor, secondaryFor, notePrimaryFor 
     const changed = [];
     entry.notes.forEach((note, noteIndex) => {
       if (!note || typeof note !== "object" || !note.text) return;
-      const result = gateNote(note.text, { primary, secondary });
+      const result = gateNote(note.text, { primary, secondary, printForms });
       if (!result.edits.length) return;
       if (mode === "revert") note.text = result.text;
       changed.push({ note: noteIndex + 1, edits: result.edits.map(({ kind, model, ocr, kept }) => ({ kind, model, ocr, ...(kept ? { kept } : {}) })) });

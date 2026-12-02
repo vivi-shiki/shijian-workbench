@@ -2071,6 +2071,9 @@ export class EbookStore {
       const gateReference = gateMode === "off" ? null : await readOptionalJson("references/yiyuji-txt.json");
       const gateScriptMap = gateMode === "off" ? {} : (await readOptionalJson("references/script-map.json")) || {};
       const gateInverse = inverseScriptMap(gateScriptMap);
+      // Variant forms this book prints, checked on the page images (R7.2), e.g.
+      // { "chars": "曽擕増厠内户絶呉横" }. Without the file no variant is changed.
+      const gatePrintForms = gateMode === "off" ? "" : String((await readOptionalJson("references/print-forms.json"))?.chars || "");
       const toSimplified = text => [...String(text || "")].map(char => gateInverse[char] || char).join("");
       const primaryIndex = Math.max(0, loaded.findIndex(result => isLineLevelResult(result)));
       const pageText = (index, pageNumber, mainOnly) => {
@@ -2092,7 +2095,7 @@ export class EbookStore {
             lines: (entry.lines || []).map(toSimplified) }, gateReference, { limit: 1 })[0];
           return best && best.score >= 0.5 ? best.text : "";
         },
-        scriptMap: gateScriptMap, mode: gateMode
+        scriptMap: gateScriptMap, printForms: gatePrintForms, mode: gateMode
       });
       // Main-text completeness uses the line-level OCR layout in every layout mode.
       const completenessLayouts = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
