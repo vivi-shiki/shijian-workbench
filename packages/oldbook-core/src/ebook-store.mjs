@@ -1469,7 +1469,7 @@ export function buildSiliconFlowRequestVariants({ model, messages, max_tokens: m
   return [{ ...common, response_format: { type: "json_object" } }, common];
 }
 
-async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens, generation = siliconFlowGenerationConfig() }) {
+export async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens, generation = siliconFlowGenerationConfig(), retryDelayMs = 1_000 }) {
   const endpoint = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
   const variants = buildSiliconFlowRequestVariants({
     model, messages, ...generation,
@@ -1487,8 +1487,10 @@ async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens,
           signal: AbortSignal.timeout(generation.timeout_ms || DEFAULT_REQUEST_TIMEOUT_MS)
         });
         if (response.ok) {
-          const { content, usage } = await readChatCompletion(response);
-          if (!content) throw Object.assign(new Error("硅基流动响应中没有 message.content"), { status: 502 });
+          const { content, usage, finish_reason: finish } = await readChatCompletion(response);
+          // R15.1: an empty answer (the stream ended with thinking only) is
+          // retried like a busy server rather than ending the run.
+          if (!content) throw Object.assign(new Error(`硅基流动返回空答案（finish_reason=${finish ?? "无"}，输出 ${usage?.completion_tokens ?? "?"} token）`), { code: "empty_answer" });
           return { content, usage };
         }
         const body = await response.json().catch(() => ({}));
@@ -1497,7 +1499,7 @@ async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens,
         if (response.status === 400 && variantIndex === 0) { lastError = error; break; }
         if (![429, 503, 504].includes(response.status) || attempt === 3) throw error;
         lastError = error;
-        await delay(1_000 * 2 ** attempt);
+        await delay(retryDelayMs * 2 ** attempt);
       } catch (error) {
         lastError = error;
         if (error.status === 400 && variantIndex === 0) break;
@@ -1507,7 +1509,7 @@ async function siliconFlowRequest({ apiKey, baseUrl, model, messages, maxTokens,
           throw Object.assign(new Error(`硅基流动请求超时（${Math.round((generation.timeout_ms || DEFAULT_REQUEST_TIMEOUT_MS) / 1000)} 秒，已重试）`),
             { code: "request_timeout", cause: error });
         }
-        await delay(1_000 * 2 ** attempt);
+        await delay(retryDelayMs * 2 ** attempt);
       }
     }
   }
