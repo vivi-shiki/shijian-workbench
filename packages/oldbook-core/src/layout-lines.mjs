@@ -170,11 +170,16 @@ export function orderColumn(columnItems, sizeOf = () => null) {
 // Characters of the anchor line that stand above the note, estimated from the
 // anchor's height per character. Notes that start in a later column follow
 // the whole anchor line.
+const LAST_CELL_OVERLAP = 0.75;
+
 function anchorOffset(anchor, noteItem, noteLine, anchorLine) {
   const length = [...anchor.text].length;
   if (!length) return 0;
   if (noteLine.col !== anchorLine.col) return length;
   const perChar = anchor.h / length;
+  // R8.3: the OCR box reaches a little below the last character; a note that
+  // starts inside the last character cell follows the whole column.
+  if (noteItem.y >= anchor.y + anchor.h - perChar * LAST_CELL_OVERLAP) return length;
   const raw = Math.round((noteItem.y - anchor.y) / Math.max(1, perChar));
   return Math.max(0, Math.min(length, raw));
 }
