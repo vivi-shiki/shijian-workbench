@@ -94,3 +94,44 @@ test("normalized CER folds orthographic variants but keeps distinct characters a
   assert.equal(result.strict_cer.main, 0.6);
   assert.equal(result.normalized_cer.main, 0.2, "only 巳/已 remains an error");
 });
+
+// R6 (Vivi, 2026-12-02 08:42): scoring compares like with like.
+const poem = (id, pages, lines, notes, extra = {}) => ({ id, kind: "poem", title: "", lines, prose: "", notes, source_pages: pages, ...extra });
+const at = (line, offset) => ({ field: "lines", line, offset });
+const both = (line, offset, text) => ({ position: at(line, offset), layout_position: at(line, offset), text });
+
+test("eval scope: notes printed at one place are compared as one block, however they are split", () => {
+  const goldDoc = { entries: [poem("e1", [39], ["花時春愁劇鷓鴣，", "紅雨一庭蕪。"], [
+    both(1, 7, "白居易詩：花時同醉破春愁。"), both(1, 7, "唐《本草》：鷓鴣生於江南，形如母雞。")])] };
+  const candidate = { entries: [poem("c1", [39], ["花時春愁劇鷓鴣，", "紅雨一庭蕪。"], [
+    both(1, 7, "白居易詩：花時同醉破春愁。唐《本草》：鷓鴣生於江南，形如母雞。")])] };
+  const report = evaluateCandidate(candidate, goldDoc);
+  assert.equal(report.layout_note_lines.gold, 1);
+  assert.equal(report.layout_note_lines.matched, 1);
+  assert.equal(report.layout_note_lines.aligned_position, 1);
+});
+
+test("eval scope: a note is only paired with a note of the same poem and page", () => {
+  const goldDoc = { entries: [
+    poem("e1", [37], ["春空淡白照銀紗，", "一徑幽尋避月華。"], [both(1, 5, "一作似。")]),
+    poem("e2", [27], ["衣香暗接水光浮，", "殘陽沒後寒燈小。"], [both(1, 6, "一作煙。")])] };
+  const candidate = structuredClone(goldDoc);
+  const report = evaluateCandidate(candidate, goldDoc);
+  assert.equal(report.layout_note_lines.aligned_position, 1);
+  candidate.entries[1].notes = [];
+  const missing = evaluateCandidate(candidate, goldDoc);
+  assert.equal(missing.layout_note_lines.matched, 1, "一作煙 is not paired with 一作似 of another poem");
+});
+
+test("eval scope: two identical notes in one poem are paired one to one", () => {
+  const goldDoc = { entries: [poem("e1", [41], ["千蝶帳深縈午夢，", "九雛釵重因春笄。"], [both(1, 7, "注見前。"), both(2, 7, "注見前。")])] };
+  const report = evaluateCandidate(structuredClone(goldDoc), goldDoc);
+  assert.equal(report.layout_note_lines.aligned_position, 1);
+});
+
+test("eval scope: a series title repeated on every poem of the series counts once", () => {
+  const series = index => ({ series: { title: "催粧詩六首", index, total: 2 } });
+  const goldDoc = { entries: [poem("e1", [19], ["嬌羞不肯下粧臺，"], [], series(1)), poem("e2", [19], ["十步笙歌響碧霄，"], [], series(2))] };
+  const candidate = { entries: [poem("c1", [19], ["嬌羞不肯下粧臺，"], [], series(1)), poem("c2", [19], ["十步笙歌響碧霄，"], [])] };
+  assert.equal(evaluateCandidate(candidate, goldDoc).strict_cer.main, 0);
+});

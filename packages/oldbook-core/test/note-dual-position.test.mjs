@@ -30,10 +30,14 @@ test("dual position: offsets count characters of the line, not stripped text", (
   assert.deepEqual(note.layout_position, { field: "lines", line: 2, offset: 2 }, "after 夢裏, before the comma");
 });
 
-test("dual position: notes without a matching layout note get no layout_position", () => {
+// Superseded by R5.6 (2026-12-02): such a note now gets a fallback page
+// position, tagged so it is never mistaken for one the layout located.
+test("dual position: notes without a matching layout note get only a tagged fallback layout_position", () => {
   const data = payload();
   data.entries[0].notes[0].text = "完全不同的注文內容";
-  assert.equal("layout_position" in attachLayoutPositions(data, bundles).entries[0].notes[0], false);
+  const note = attachLayoutPositions(data, bundles).entries[0].notes[0];
+  assert.ok(["sentence_end", "poem_end"].includes(note.layout_fallback));
+  assert.equal("candidate_position" in note, false);
 });
 
 test("dual position: layout_position survives merging and is shifted on continuation", () => {

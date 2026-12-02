@@ -36,8 +36,13 @@ export function characterErrorRate(candidate, reference) {
 function streams(document) {
   let main = "";
   let notes = "";
+  let previousSeries = "";
   for (const entry of document?.entries || []) {
-    main += [entry.title, entry.subtitle, entry.series?.title, ...(entry.lines || []), entry.prose].map(strictChars).join("");
+    // A series title repeated on each poem of the series is counted once (R6).
+    const series = strictChars(entry.series?.title);
+    const seriesOnce = series && series !== previousSeries ? series : "";
+    if (series) previousSeries = series;
+    main += [entry.title, entry.subtitle, seriesOnce, ...(entry.lines || []), entry.prose].map(strictChars).join("");
     notes += (entry.notes || []).map(note => strictChars(note.text)).join("");
   }
   return { main, notes };
@@ -103,13 +108,25 @@ function mapBoundary(a, b, index) {
   return ib;
 }
 
+// Notes printed at one place form one block (R6): the book prints them as one
+// run of small characters, so how an edition splits them is not scored.
 function lineNotes(document, key = "position") {
-  return (document?.entries || []).flatMap(entry => (entry.notes || [])
-    .filter(note => note[key]?.field === "lines")
-    .map(note => ({ text: han(note.text), line: han(entry.lines?.[note[key].line - 1]), offset: note[key].offset,
-      entry, hanLines: (entry.lines || []).map(han), index: hanIndex(entry.lines || [], note[key].line, note[key].offset),
-      lineNumber: note[key].line })));
+  return (document?.entries || []).flatMap(entry => {
+    const blocks = new Map();
+    for (const note of entry.notes || []) {
+      if (note[key]?.field !== "lines") continue;
+      const place = `${note[key].line}:${note[key].offset}`;
+      const block = blocks.get(place);
+      if (block) { block.text += han(note.text); continue; }
+      blocks.set(place, { text: han(note.text), line: han(entry.lines?.[note[key].line - 1]), offset: note[key].offset,
+        entry, pages: new Set((entry.source_pages || []).map(Number)), hanLines: (entry.lines || []).map(han),
+        index: hanIndex(entry.lines || [], note[key].line, note[key].offset), lineNumber: note[key].line });
+    }
+    return [...blocks.values()];
+  });
 }
+
+const sharesPage = (left, right) => !left.pages.size || !right.pages.size || [...left.pages].some(page => right.pages.has(page));
 
 // Agreement of note positions for one position kind: "position" is the
 // semantic place (after the glossed word), "layout_position" the page place.
@@ -121,14 +138,20 @@ function notePositionAgreement(candidate, gold, key, candidateKey = key) {
   let samePosition = 0;
   let alignedLine = 0;
   let alignedPosition = 0;
+  const used = new Set();
   for (const note of goldNotes) {
+    // Pairs stay on the same page and are one to one; equal texts (注見前)
+    // go to the nearest line.
     let best = null;
     let bestScore = 0;
     for (const other of candidateNotes) {
+      if (used.has(other) || !sharesPage(note, other)) continue;
       const score = lcsLength(note.text, other.text) / Math.max(1, note.text.length, other.text.length);
-      if (score > bestScore) { bestScore = score; best = other; }
+      const closer = best && score === bestScore && Math.abs(other.lineNumber - note.lineNumber) < Math.abs(best.lineNumber - note.lineNumber);
+      if (score > bestScore || closer) { bestScore = score; best = other; }
     }
     if (!best || bestScore < 0.6) continue;
+    used.add(best);
     matched += 1;
     if (best.line === note.line) { sameLine += 1; if (best.offset === note.offset) samePosition += 1; }
     const mapped = mapBoundary(best.hanLines.join(""), note.hanLines.join(""), best.index);
