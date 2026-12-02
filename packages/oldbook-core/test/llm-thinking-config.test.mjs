@@ -26,7 +26,7 @@ test("R1.1 thinking can be turned off and tuned from the environment", () => {
   assert.equal(off.thinking_budget, null);
   const tuned = siliconFlowGenerationConfig({ SILICONFLOW_THINKING_BUDGET: "4096", SILICONFLOW_MAX_TOKENS: "20000" });
   assert.equal(tuned.thinking_budget, 4096);
-  assert.equal(tuned.max_tokens, 20000);
+  assert.equal(tuned.max_tokens, 4096 + 16384, "R14: the answer keeps 16384 tokens even when max_tokens is set lower");
 });
 
 test("R1.1 max_tokens always leaves room for the answer after the thinking budget", () => {
