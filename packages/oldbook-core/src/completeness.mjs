@@ -65,3 +65,33 @@ export function findUnreadableColumns({ pages, mainLinesByPage }) {
   }
   return diagnostics;
 }
+
+// Note completeness (R7.3): small-character notes the layout layer found must
+// appear in the generated notes. Short pieces (a half column carried over from
+// the previous page, a three-character attribution) are not checked.
+export const MIN_NOTE_CHARS = 6;
+
+export function layoutNoteTexts(layout) {
+  return (layout?.notes || []).filter(note => hanOnly(note.text)).map(note => ({ note_id: note.note_id, text: note.text }));
+}
+
+// notesByPage: Map(page -> [{ note_id, text }]). outputText: text of every
+// generated note that may hold those pages' notes.
+export function findMissingNoteText({ pages, notesByPage, outputText }) {
+  const diagnostics = [];
+  const output = hanOnly(outputText);
+  for (const page of pages) {
+    const missing = [];
+    for (const note of notesByPage.get(page) || []) {
+      const text = hanOnly(note.text);
+      if (text.length < MIN_NOTE_CHARS || /口{3,}/u.test(text) || output.includes(text)) continue;
+      const { aligned } = output.length ? alignLocal(text, output) : { aligned: 0 };
+      if (aligned / text.length < MIN_COVERAGE) missing.push({ note_id: note.note_id, text: note.text });
+    }
+    if (missing.length) {
+      diagnostics.push({ code: "note_text_missing", source_pages: [page], missing,
+        message: `第 ${page} 页有 ${missing.length} 段小字注没有出现在结果的 notes 中：${missing.map(item => item.text).join(" / ")}` });
+    }
+  }
+  return diagnostics;
+}

@@ -9,7 +9,7 @@ import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
 import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
-import { entryMainText, findMissingMainText, findUnreadableColumns, layoutMainLines } from "./completeness.mjs";
+import { entryMainText, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
 import { repairBookLayouts } from "./ocr-repair.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
 import {
@@ -62,7 +62,7 @@ export function warningOnlyGenerationPolicy(env = process.env) {
 export const RETRYABLE_DIAGNOSTIC_CODES = Object.freeze([
   "regulated_verse_line_width", "regulated_verse_line_count", "missing_line_punctuation",
   "title_matches_first_line", "duplicate_line", "continuation_overlap", "context_leak", "invalid_candidate",
-  "note_text_in_lines", "main_text_missing"
+  "note_text_in_lines", "main_text_missing", "note_text_missing"
 ]);
 
 export function retryableDiagnostics(warnings) {
@@ -82,7 +82,7 @@ export function pickBetterAttempt(current, candidate) {
   if (!current) return candidate;
   if (!candidate) return current;
   const score = attempt => retryableDiagnostics(attempt.validation?.warnings)
-    .reduce((sum, item) => sum + (item.code === "main_text_missing" ? (item.missing?.length || 1) : 1), 0);
+    .reduce((sum, item) => sum + (["main_text_missing", "note_text_missing"].includes(item.code) ? (item.missing?.length || 1) : 1), 0);
   return score(candidate) < score(current) ? candidate : current;
 }
 
@@ -1153,7 +1153,7 @@ export function buildClassicRetryPrompt(diagnostics) {
     "上一候选存在程序可以确定的问题。请按原规则重新生成同一目标批次的完整 JSON，不得输出解释。",
     "只根据双 OCR 和版面证据修正，不得为满足句数或字数而补造、复制、挪用正文。",
     "若完整作品实际只有四句，应按绝句判断；只有八句且每句字数相符时才能判为律诗。超过固定句数时即使 boundary_state=open 也不得沿用绝句或律诗体裁。证据不足时 form 留空并在 issues 记录，不要用错误体裁强行闭合。",
-    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。note_text_in_lines 表示 lines 中列出的诗句文字只出现在版面判定的夹注（role=note）中：把它移回对应的 notes，lines 只保留 role=main 的大字正文。main_text_missing 表示版面判定的大字正文列（missing 中列出 OCR 读法）没有出现在结果里：回查对应页证据，把遗漏的诗句、题名或散文按原位置补进相应条目；若确认是印章、页码、刊记等不属于正文的文字，可以不补，并在 issues 中说明。",
+    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。note_text_in_lines 表示 lines 中列出的诗句文字只出现在版面判定的夹注（role=note）中：把它移回对应的 notes，lines 只保留 role=main 的大字正文。main_text_missing 表示版面判定的大字正文列（missing 中列出 OCR 读法）没有出现在结果里：回查对应页证据，把遗漏的诗句、题名或散文按原位置补进相应条目；若确认是印章、页码、刊记等不属于正文的文字，可以不补，并在 issues 中说明。note_text_missing 表示版面判定的双行小字注（missing 中列出 OCR 读法）没有出现在任何 notes 里：回查对应页证据，把这条注按原书文字补进它所属条目的 notes（题下注、组诗题注也一样），不得放进 lines。",
     `机器诊断：${JSON.stringify(safeDiagnostics)}`
   ].join("\n");
 }
@@ -2107,6 +2107,15 @@ export class EbookStore {
           ...document.entries.filter(entry => entry.source_pages?.some(page => page >= pageStart - 1 && page <= pageEnd))]
           .map(entryMainText).join("|")
       });
+      const completenessNotes = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
+        .map(layout => [layout.page_number, layoutNoteTexts(layout)]));
+      const missingNoteText = (parsed, pageStart, pageEnd) => findMissingNoteText({
+        pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
+        notesByPage: completenessNotes,
+        outputText: [...(Array.isArray(parsed?.entries) ? parsed.entries : []),
+          ...document.entries.filter(entry => entry.source_pages?.some(page => page >= pageStart - 1 && page <= pageEnd + 1))]
+          .flatMap(entry => (Array.isArray(entry?.notes) ? entry.notes : []).map(note => (typeof note === "string" ? note : note?.text) || "")).join("|")
+      });
       const processChunk = async (pageStart, pageEnd, adaptiveDepth = 0) => {
         const contextStart = Math.max(1, pageStart - DEFAULT_CONTEXT_OVERLAP);
         const contextEnd = Math.min(pageCount, pageEnd + DEFAULT_CONTEXT_OVERLAP);
@@ -2244,7 +2253,7 @@ export class EbookStore {
                 if (layoutWarnings.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...layoutWarnings] };
               }
               if (!classic) {
-                const missing = [...missingMainText(parsed, pageStart, pageEnd), ...findUnreadableColumns({
+                const missing = [...missingMainText(parsed, pageStart, pageEnd), ...missingNoteText(parsed, pageStart, pageEnd), ...findUnreadableColumns({
                   pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
                   mainLinesByPage: completenessLayouts })];
                 if (missing.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...missing] };
