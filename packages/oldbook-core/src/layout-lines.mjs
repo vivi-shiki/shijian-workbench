@@ -22,6 +22,9 @@ export const DEFAULT_LAYOUT_PROFILE = Object.freeze({
   column_reach: 0.6,            // × pitch: a line this close to a column belongs to it
   default_main_width: 100,      // px, when no main width can be measured
   band_overlap: 0.5,            // vertical overlap that puts two lines side by side
+  title_max_chars: 12,          // R12: a title column holds at most this many characters
+  title_min_indent: 1,          //      and starts this many character cells below the top of the text block
+  title_max_indent: 4.5,        //      but no further down
   last_cell_overlap: 0.75,      // R8.3: a note starting in the last character cell follows the column
   min_term_length: 2,           // shortest candidate glossed word
   half_max_width: 0.92,         // × main width: narrower "large" lines may be a note half
@@ -367,6 +370,8 @@ export function buildPageLayout(page, options = {}) {
     return line;
   });
 
+  markTitleLines(lines, profile);
+
   const readingOrder = [];
   for (const gridIndex of occupied) {
     const columnItems = textItems.filter(item => columnIndex.get(item) === gridIndex);
@@ -393,6 +398,28 @@ export function buildPageLayout(page, options = {}) {
     reading_order: readingOrder,
     notes
   };
+}
+
+// R12: title columns (poem and series titles, year headings, signatures) are
+// short main columns set a little down from the top of the text block, with
+// nothing above them in their column.
+function markTitleLines(lines, profile) {
+  const main = lines.filter(line => line.zone === "MainZone" && line.text);
+  const hanLength = line => [...line.text].filter(char => /\p{Script=Han}/u.test(char)).length;
+  const pitches = main.filter(line => hanLength(line) >= 3).map(line => line.bbox[3] / hanLength(line)).sort((a, b) => a - b);
+  if (!pitches.length) return;
+  const pitch = pitches[Math.floor(pitches.length / 2)];
+  const top = Math.min(...main.map(line => line.bbox[1]));
+  const occupied = lines.filter(line => line.text && (line.zone === "MainZone" || line.zone === "InterlinearNoteZone" || line.zone === "UnclassifiedZone"));
+  for (const line of main) {
+    const length = hanLength(line);
+    const indent = (line.bbox[1] - top) / pitch;
+    if (length < 2 || length > profile.title_max_chars || indent < profile.title_min_indent || indent > profile.title_max_indent) continue;
+    const [x, y, w] = line.bbox;
+    const above = occupied.some(other => other !== line && other.bbox[1] + other.bbox[3] <= y + pitch * 0.25 &&
+      other.bbox[0] < x + w * 0.8 && other.bbox[0] + other.bbox[2] > x + w * 0.2);
+    if (!above) line.role = "title";
+  }
 }
 
 // Lays out a run of pages; pages whose own widths are ambiguous borrow the

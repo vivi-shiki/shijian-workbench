@@ -8,6 +8,7 @@ import { atomicJson, safeId } from "./project-store.mjs";
 import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
+import { splitCountedSeries } from "./series-structure.mjs";
 import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
 import { dropUnprintedRepeats } from "./duplicate-runs.mjs";
 import { entryMainText, findBoundaryGaps, findEmptyTargetPages, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
@@ -816,7 +817,7 @@ export function attachLayoutPositions(payload, pageBundles) {
   for (const bundle of pageBundles || []) {
     for (const result of bundle.results || []) {
       for (const region of result.regions || []) {
-        if (region.role === "main") mains.set(region.evidence_id, region.text);
+        if (region.role === "main" || region.role === "title") mains.set(region.evidence_id, region.text);
         if (region.role === "note" && region.after) notes.push({ ...region, page_number: bundle.page_number });
       }
     }
@@ -955,7 +956,7 @@ export function layoutPageEvidence(layout, page, resultId) {
     if (line.unreadable) {
       regions.push({ evidence_id: evidenceId(line), role: "unreadable", text: "" });
     } else {
-      regions.push({ evidence_id: evidenceId(line), role: "main", text: line.text,
+      regions.push({ evidence_id: evidenceId(line), role: line.role === "title" ? "title" : "main", text: line.text,
         ...(line.text_source === "reference" ? { ocr_source: "reference" } : {}) });
     }
     for (const item of (layout.unplaced || []).filter(entry => entry.after_line_id === lineId)) {
@@ -1052,7 +1053,7 @@ export function vetoNoteTextInLines(payload, warnings) {
   return { payload: output, warnings: removed };
 }
 
-const LAYOUT_LINES_GLOSSED_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
+const LAYOUT_LINES_GLOSSED_RULE = "版面已由程序判定：target_pages 中 role=main 是大字正文，role=note 是双行夹注（已按先右后左拼接），role=banxin 是版心。role=title 是版面判定的题名列（诗题、组诗总题、年份、署名），不得放进 lines；组诗总题下的各首诗各成一个条目，series.title 填总题原文，series.index 依次编号，series.total 填首数（总题写明「某首」时照写）。role=note 的文字不得放入 lines 或 title；after 指向夹注在纸面上紧跟的那段正文，offset 是它前面有几个大字。诗句里的夹注由程序计算圈号位置（纸面位置另记为 layout_position），你不必输出 position，这一条优先于前面关于 position 的要求；题下注仍按原规则输出 position。你只需为每条注填写 anchor：先从注文内容找出被注的具体词语（可能在纸面位置之前的一句或同句前部），照抄正文里的原字，不加标点。若 role=note 带 term，它是程序按字面重合找到的候选被注词语（注文里最先出现、与正文相同的两字以上片段）：确认无误就把它填为 anchor，不对就依注文内容改填；一条注涉及多个词语时填注文最先提到的那个。“某一作某”这类校勘注是例外：anchor 填被校的那个字或词，哪怕只有一个字。找不到具体被注词语时 anchor 填空字符串，程序会挂在纸面所跟那一句的句末（句末标点之前）。";
 
 const PAGE_NOTE_PLACEMENT = "注码的位置忠于原书：原书怎么插就怎么插，夹注印在句中就插在句中对应的字后，印在句末就挂句末，offset 取夹注在原书上紧跟的那个大字之后；认不出插在哪个字后时挂在所在那一句的句末（句末标点之前）；连所在句子也认不出时挂在诗末（最后一句句末）。同一处的多条注按原书先后排列，不得合并。";
 const GLOSSED_NOTE_PLACEMENT = "必须先从注文内容和原版位置找出被注的具体词语，再把 offset 设在该词语之后；找不到具体被注词语时才挂在该句句末（句末标点之前），不得为省事统一挂在诗句末尾，也不得把同句中所注词语不同的两条注文合并。";
@@ -2303,6 +2304,7 @@ export class EbookStore {
               throw error;
             }
             if (layoutMode === "lines") parsed = attachLayoutPositions(parsed, bundles);
+            parsed = splitCountedSeries(parsed);
             try {
               if (classic) {
                 trimClassicContextOutput(parsed, bundles, pageStart, pageEnd, document);
