@@ -3,6 +3,7 @@
 // characters cannot be aligned into the output is reported as missing.
 
 import { alignLocal, hanOnly } from "./edit-gate.mjs";
+import { GARBLED_CONFIDENCE, SIMPLIFIED_ONLY } from "./ocr-repair.mjs";
 
 export const MIN_COLUMN_CHARS = 3;
 export const MIN_COVERAGE = 0.6;
@@ -64,4 +65,49 @@ export function findUnreadableColumns({ pages, mainLinesByPage }) {
     }
   }
   return diagnostics;
+}
+
+// Note completeness (R7.3): small-character notes the layout layer found must
+// appear in the generated notes. Short pieces (a half column carried over from
+// the previous page, a three-character attribution) are not checked.
+export const MIN_NOTE_CHARS = 6;
+
+// A note with a line OCR could not read well (a seal under the small
+// characters comes out as low-confidence simplified-looking text) is not
+// checked: its text is not evidence of what the book prints.
+export function layoutNoteTexts(layout) {
+  const byId = new Map((layout?.lines || []).map(line => [line.line_id, line]));
+  const garbled = note => (note.line_ids || []).map(id => byId.get(id)).some(line => line &&
+    ((Number.isFinite(line.conf) && line.conf < GARBLED_CONFIDENCE) || SIMPLIFIED_ONLY.test(line.text || "")));
+  return (layout?.notes || []).filter(note => hanOnly(note.text) && !garbled(note))
+    .map(note => ({ note_id: note.note_id, text: note.text }));
+}
+
+// notesByPage: Map(page -> [{ note_id, text }]). outputText: text of every
+// generated note that may hold those pages' notes.
+export function findMissingNoteText({ pages, notesByPage, outputText }) {
+  const diagnostics = [];
+  const output = hanOnly(outputText);
+  for (const page of pages) {
+    const missing = [];
+    for (const note of notesByPage.get(page) || []) {
+      const text = hanOnly(note.text);
+      if (text.length < MIN_NOTE_CHARS || /口{3,}/u.test(text) || output.includes(text)) continue;
+      const { aligned } = output.length ? alignLocal(text, output) : { aligned: 0 };
+      if (aligned / text.length < MIN_COVERAGE) missing.push({ note_id: note.note_id, text: note.text });
+    }
+    if (missing.length) {
+      diagnostics.push({ code: "note_text_missing", source_pages: [page], missing,
+        message: `第 ${page} 页有 ${missing.length} 段小字注没有出现在结果的 notes 中：${missing.map(item => item.text).join(" / ")}` });
+    }
+  }
+  return diagnostics;
+}
+
+// R7.5: after a chunk is merged, the page it shares with the previous chunk is
+// checked again; main text lost in the hand-over is reported for a retry.
+export function findBoundaryGaps({ page, mainLinesByPage, outputText }) {
+  return findMissingMainText({ pages: [page], mainLinesByPage, outputText }).map(item => ({ ...item,
+    code: "chunk_boundary_text_missing",
+    message: `第 ${page} 页（与上一块交接的页）有 ${item.missing.length} 列大字正文在合并后缺失：${item.missing.map(entry => entry.text).join(" / ")}` }));
 }
