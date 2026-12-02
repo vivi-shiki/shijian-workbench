@@ -33,3 +33,9 @@ test("front-matter seals: a page scanned sideways (wider than tall) is not a tex
   assert.equal(isNonTextPage({ width: 1362, height: 2079 }), false);
   assert.equal(isNonTextPage({}), false);
 });
+
+test("front-matter seals: the block-level OCR's seal reading is not shown to the model either", async () => {
+  const { withoutSealReadings } = await import("../src/ebook-store.mjs");
+  const page = { ...page3, regions: [{ bbox: [953, 327, 151, 1117], raw_text: "常熟丁秉衡先生註" }, { bbox: [375, 336, 480, 1625], raw_text: "罡罡\n三雨\n羅羅\n山王" }] };
+  assert.deepEqual(withoutSealReadings(page).regions.map(region => region.raw_text), ["常熟丁秉衡先生註"]);
+});
