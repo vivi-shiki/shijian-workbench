@@ -1,9 +1,19 @@
 // Edit gate: the model may only change an OCR character when another source
 // supports the change (the second OCR, or the reference edition). Unsupported
-// substitutions are reverted to the line-level OCR (PP-OCR) reading.
-// Insertions and deletions are left alone; structure is not the gate's job.
+// substitutions are reverted to the line-level OCR (PP-OCR) reading. In notes,
+// short runs of characters neither OCR has (titles the model supplied) are
+// also taken out. Deletions are left alone; structure is not the gate's job.
+
+import { foldVariants } from "./variant-chars.mjs";
 
 const isHan = char => /\p{Script=Han}/u.test(char);
+const sameCharacter = (a, b) => a !== b && foldVariants(a) === foldVariants(b);
+
+// OLDBOOK_EDIT_GATE: revert (default, R7.1) puts back what the OCR reads;
+// report only warns; off skips the gate.
+export function editGateMode(env = process.env) {
+  return ["off", "report", "revert"].includes(env?.OLDBOOK_EDIT_GATE) ? env.OLDBOOK_EDIT_GATE : "revert";
+}
 export const hanOnly = text => [...String(text || "")].filter(isHan).join("");
 
 // Simplified→traditional (or variant) correspondences learned from reviewed
@@ -86,13 +96,20 @@ export function gateLines(lines, { primary = "", secondary = "", reference = "",
   const reverts = [];
   model.forEach((char, index) => {
     const pj = toP.mapping[index];
-    if (pj < 0 || p[pj] === char) return;
     const vj = toV.mapping[index] ?? -1;
+    // R7.2: the two OCRs give two forms of one character; the block-level OCR
+    // keeps the book's form, the model wrote the standard one.
+    if (pj >= 0 && p[pj] === char && vj >= 0 && sameCharacter(v[vj], char)) {
+      fixed[index] = v[vj];
+      reverts.push({ index, kind: "variant", from: char, to: v[vj], secondary: v[vj], reference: null });
+      return;
+    }
+    if (pj < 0 || p[pj] === char) return;
     const rj = toR.mapping[index] ?? -1;
     if (vj >= 0 && v[vj] === char) return;
     if (rj >= 0 && refEqual(char, r[rj])) return;
     fixed[index] = p[pj];
-    reverts.push({ index, from: char, to: p[pj], secondary: vj >= 0 ? v[vj] : null, reference: rj >= 0 ? r[rj] : null });
+    reverts.push({ index, kind: "substitution", from: char, to: p[pj], secondary: vj >= 0 ? v[vj] : null, reference: rj >= 0 ? r[rj] : null });
   });
   if (!reverts.length) return { lines, reverts };
   let cursor = 0;
@@ -104,23 +121,149 @@ export function gateLines(lines, { primary = "", secondary = "", reference = "",
   return { lines: out, reverts };
 }
 
+// Fitting alignment: every character of `query` against the best-matching
+// stretch of `target` (unit costs). Returns for each query index the target
+// index or -1 (an inserted character), and how many characters matched.
+export function alignFit(query, target) {
+  const q = [...query];
+  const t = [...target];
+  const cols = t.length + 1;
+  const cost = new Uint32Array((q.length + 1) * cols);
+  const move = new Uint8Array((q.length + 1) * cols); // 1 diag, 2 up (query char inserted), 3 left (target char skipped)
+  for (let i = 1; i <= q.length; i += 1) { cost[i * cols] = i; move[i * cols] = 2; }
+  for (let i = 1; i <= q.length; i += 1) {
+    for (let j = 1; j <= t.length; j += 1) {
+      const at = i * cols + j;
+      const diag = cost[at - cols - 1] + (q[i - 1] === t[j - 1] ? 0 : 1);
+      const up = cost[at - cols] + 1;
+      const left = cost[at - 1] + 1;
+      if (diag <= up && diag <= left) { cost[at] = diag; move[at] = 1; }
+      else if (up <= left) { cost[at] = up; move[at] = 2; }
+      else { cost[at] = left; move[at] = 3; }
+    }
+  }
+  let j = 0;
+  for (let k = 1; k <= t.length; k += 1) if (cost[q.length * cols + k] < cost[q.length * cols + j]) j = k;
+  const mapping = new Array(q.length).fill(-1);
+  let i = q.length;
+  let matched = 0;
+  while (i > 0) {
+    const step = j > 0 ? move[i * cols + j] : 2;
+    if (step === 1) { mapping[i - 1] = j - 1; if (q[i - 1] === t[j - 1]) matched += 1; i -= 1; j -= 1; }
+    else if (step === 2) i -= 1;
+    else j -= 1;
+  }
+  return { mapping, matched };
+}
+
+// Punctuation left over after characters are taken out of a note.
+function tidyNote(text) {
+  let out = text;
+  for (let pass = 0; pass < 3; pass += 1) {
+    out = out.replace(/《[·・]+/gu, "《").replace(/[·・]+》/gu, "》").replace(/《》/gu, "")
+      .replace(/《([詩詞賦文])》/gu, "$1").replace(/“”/gu, "").replace(/([，。：；、])+/gu, "$1").replace(/^[，。：；、]+/u, "");
+  }
+  return out;
+}
+
+// R7.1: one note against the OCR text of its pages (primary: line-level,
+// secondary: block-level; either may miss the note). Unsupported changed
+// characters go back to the OCR reading; runs of two to MAX_REMOVED_RUN added
+// characters (book and chapter titles the model supplied) are taken out; a
+// single added character, or a longer run, is only reported. R7.2: a standard form goes back to the variant
+// the block-level OCR reads.
+// Added runs longer than this are more likely text the OCR missed than a title
+// the model supplied: they are reported, not taken out.
+export const MAX_REMOVED_RUN = 8;
+
+export function gateNote(text, { primary = "", secondary = "", minAligned = 0.5 } = {}) {
+  const model = [...hanOnly(text)];
+  if (!model.length) return { text, edits: [] };
+  const p = [...hanOnly(primary)];
+  const v = [...hanOnly(secondary)];
+  const fit = source => {
+    if (!source.length) return null;
+    const result = alignFit(model.join(""), source.join(""));
+    return result.matched >= Math.max(4, model.length * minAligned) ? result.mapping : null;
+  };
+  const toP = fit(p);
+  const toV = fit(v);
+  if (!toP && !toV) return { text, edits: [] };
+  const fixed = [...model];
+  const removed = new Set();
+  const edits = [];
+  const inserted = [];
+  model.forEach((char, index) => {
+    const pc = toP && toP[index] >= 0 ? p[toP[index]] : null;
+    const vc = toV && toV[index] >= 0 ? v[toV[index]] : null;
+    if (pc == null && vc == null) { inserted.push(index); return; }
+    if (char !== pc && char !== vc) {
+      const ocr = pc ?? vc;
+      fixed[index] = ocr;
+      edits.push({ kind: "substitution", index, model: char, ocr });
+    }
+    if (fixed[index] === pc && vc && sameCharacter(vc, fixed[index])) {
+      edits.push({ kind: "variant", index, model: fixed[index], ocr: vc });
+      fixed[index] = vc;
+    }
+  });
+  // Group added characters into runs.
+  for (let k = 0; k < inserted.length;) {
+    let end = k;
+    while (end + 1 < inserted.length && inserted[end + 1] === inserted[end] + 1) end += 1;
+    const run = inserted.slice(k, end + 1);
+    const kept = run.length < 2 || run.length > MAX_REMOVED_RUN;
+    if (!kept) run.forEach(index => removed.add(index));
+    edits.push({ kind: "insertion", index: run[0], model: run.map(index => model[index]).join(""), ocr: "", kept });
+    k = end + 1;
+  }
+  edits.sort((a, b) => a.index - b.index);
+  if (!edits.some(edit => !edit.kept)) return { text, edits };
+  let cursor = 0;
+  const out = [...String(text)].map(char => {
+    if (!isHan(char)) return char;
+    const index = cursor++;
+    return removed.has(index) ? "" : fixed[index];
+  }).join("");
+  return { text: tidyNote(out), edits };
+}
+
 // Gate every generated entry of a chunk. mode "report" leaves the text as the
 // model wrote it and returns warnings; mode "revert" also restores the OCR
-// character. Returns the warnings (code unsupported_edit).
-export function gateEntries(entries, { primaryFor, secondaryFor, findReference = () => "", scriptMap = {}, mode = "report" } = {}) {
+// character. Lines are checked against main-text OCR (primaryFor/secondaryFor),
+// notes against the whole page OCR (notePrimaryFor/noteSecondaryFor).
+export function gateEntries(entries, { primaryFor, secondaryFor, notePrimaryFor = null, noteSecondaryFor = null,
+  findReference = () => "", scriptMap = {}, mode = "report" } = {}) {
   const warnings = [];
   (Array.isArray(entries) ? entries : []).forEach((entry, entryIndex) => {
-    if (!Array.isArray(entry?.lines) || !entry.lines.length) return;
-    const pages = (entry.source_pages || []).map(Number);
-    const result = gateLines(entry.lines, {
-      primary: pages.map(primaryFor).join(""), secondary: pages.map(secondaryFor).join(""),
-      reference: findReference(entry) || "", scriptMap
+    const pages = (entry?.source_pages || []).map(Number);
+    if (Array.isArray(entry?.lines) && entry.lines.length) {
+      const result = gateLines(entry.lines, {
+        primary: pages.map(primaryFor).join(""), secondary: pages.map(secondaryFor).join(""),
+        reference: findReference(entry) || "", scriptMap
+      });
+      if (result.reverts.length) {
+        if (mode === "revert") entry.lines = result.lines;
+        warnings.push({ code: "unsupported_edit", entry_index: entryIndex, source_pages: pages,
+          edits: result.reverts.map(({ line, from, to, kind }) => ({ line, kind, model: from, ocr: to })),
+          message: mode === "revert" ? "模型改字缺乏第二套 OCR 或参考本支持，已还原为 OCR 读法" : "模型改字缺乏第二套 OCR 或参考本支持，请复核" });
+      }
+    }
+    if (!notePrimaryFor || !Array.isArray(entry?.notes) || !entry.notes.length) return;
+    const primary = pages.map(notePrimaryFor).join("");
+    const secondary = noteSecondaryFor ? pages.map(noteSecondaryFor).join("") : "";
+    const changed = [];
+    entry.notes.forEach((note, noteIndex) => {
+      if (!note || typeof note !== "object" || !note.text) return;
+      const result = gateNote(note.text, { primary, secondary });
+      if (!result.edits.length) return;
+      if (mode === "revert") note.text = result.text;
+      changed.push({ note: noteIndex + 1, edits: result.edits.map(({ kind, model, ocr, kept }) => ({ kind, model, ocr, ...(kept ? { kept } : {}) })) });
     });
-    if (!result.reverts.length) return;
-    if (mode === "revert") entry.lines = result.lines;
-    warnings.push({ code: "unsupported_edit", entry_index: entryIndex, source_pages: pages,
-      edits: result.reverts.map(({ line, from, to }) => ({ line, model: from, ocr: to })),
-      message: mode === "revert" ? "模型改字缺乏第二套 OCR 或参考本支持，已还原为 OCR 读法" : "模型改字缺乏第二套 OCR 或参考本支持，请复核" });
+    if (changed.length) {
+      warnings.push({ code: "unsupported_note_edit", entry_index: entryIndex, source_pages: pages, notes: changed,
+        message: mode === "revert" ? "注文里模型改字或补字缺乏 OCR 支持，已还原为原书读法" : "注文里模型改字或补字缺乏 OCR 支持，请复核" });
+    }
   });
   return warnings;
 }

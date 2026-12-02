@@ -8,7 +8,7 @@ import { atomicJson, safeId } from "./project-store.mjs";
 import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
-import { gateEntries, inverseScriptMap } from "./edit-gate.mjs";
+import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
 import { entryMainText, findMissingMainText, findUnreadableColumns, layoutMainLines } from "./completeness.mjs";
 import { repairBookLayouts } from "./ocr-repair.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
@@ -2066,7 +2066,7 @@ export class EbookStore {
       };
       // Edit gate inputs: line-level OCR main text, the other OCR, and (when the
       // project has one) the reference edition with a learned script map.
-      const gateMode = ["off", "report", "revert"].includes(process.env.OLDBOOK_EDIT_GATE) ? process.env.OLDBOOK_EDIT_GATE : "report";
+      const gateMode = editGateMode(process.env);
       const readOptionalJson = file => fs.readFile(path.join(this.projectsRoot, id, file), "utf8").then(JSON.parse).catch(() => null);
       const gateReference = gateMode === "off" ? null : await readOptionalJson("references/yiyuji-txt.json");
       const gateScriptMap = gateMode === "off" ? {} : (await readOptionalJson("references/script-map.json")) || {};
@@ -2084,6 +2084,8 @@ export class EbookStore {
       const gateChunk = entries => gateMode === "off" ? [] : gateEntries(entries, {
         primaryFor: page => pageText(primaryIndex, page, true),
         secondaryFor: page => loaded.length > 1 ? pageText(primaryIndex === 0 ? 1 : 0, page, false) : "",
+        notePrimaryFor: page => pageText(primaryIndex, page, false),
+        noteSecondaryFor: page => loaded.length > 1 ? pageText(primaryIndex === 0 ? 1 : 0, page, false) : "",
         findReference: entry => {
           if (!gateReference) return "";
           const best = findReferenceVerses({ ...entry, title: toSimplified(entry.title),
