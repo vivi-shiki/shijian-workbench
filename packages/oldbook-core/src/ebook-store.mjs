@@ -10,7 +10,7 @@ import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
 import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
 import { entryMainText, findBoundaryGaps, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
-import { repairBookLayouts } from "./ocr-repair.mjs";
+import { isSealReading, repairBookLayouts } from "./ocr-repair.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
 import {
   buildAnnotationReviewPrompt,
@@ -783,6 +783,11 @@ export function stitchPageNotes(pageBundles) {
 
 // R8.2: a page scanned sideways (wider than tall) in a book of vertical
 // columns is a cover, a library card or a stamp page, not text of the book.
+export function withoutSealReadings(page) {
+  const regions = (page?.regions || []).filter(region => !isSealReading(region, page));
+  return regions.length === (page?.regions || []).length ? page : { ...page, regions };
+}
+
 export function isNonTextPage(page) {
   const width = Number(page?.width);
   const height = Number(page?.height);
@@ -2100,7 +2105,7 @@ export class EbookStore {
         const page = resultMaps[index].get(pageNumber) || { page_number: pageNumber, regions: [] };
         if (isNonTextPage(page)) return { page_number: pageNumber, volume: page.volume || null, source_page: page.source_page || pageNumber, regions: [], non_text_page: true };
         const layout = layoutMaps[index]?.get(pageNumber);
-        return layout ? layoutPageEvidence(layout, page, resultId) : pageEvidence(page, resultId);
+        return layout ? layoutPageEvidence(layout, page, resultId) : pageEvidence(withoutSealReadings(page), resultId);
       };
       // Edit gate inputs: line-level OCR main text, the other OCR, and (when the
       // project has one) the reference edition with a learned script map.
