@@ -105,7 +105,7 @@ function countOccurrences(text, fragment) {
   return count;
 }
 
-function repeatedLineRun(lines) {
+export function repeatedLineRun(lines) {
   for (let size = Math.floor(lines.length / 2); size >= 2; size -= 1) {
     for (let left = 0; left <= lines.length - size * 2; left += 1) {
       for (let right = left + size; right <= lines.length - size; right += 1) {
