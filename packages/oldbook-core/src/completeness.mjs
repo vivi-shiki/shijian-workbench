@@ -3,6 +3,7 @@
 // characters cannot be aligned into the output is reported as missing.
 
 import { alignLocal, hanOnly } from "./edit-gate.mjs";
+import { GARBLED_CONFIDENCE, SIMPLIFIED_ONLY } from "./ocr-repair.mjs";
 
 export const MIN_COLUMN_CHARS = 3;
 export const MIN_COVERAGE = 0.6;
@@ -71,8 +72,15 @@ export function findUnreadableColumns({ pages, mainLinesByPage }) {
 // the previous page, a three-character attribution) are not checked.
 export const MIN_NOTE_CHARS = 6;
 
+// A note with a line OCR could not read well (a seal under the small
+// characters comes out as low-confidence simplified-looking text) is not
+// checked: its text is not evidence of what the book prints.
 export function layoutNoteTexts(layout) {
-  return (layout?.notes || []).filter(note => hanOnly(note.text)).map(note => ({ note_id: note.note_id, text: note.text }));
+  const byId = new Map((layout?.lines || []).map(line => [line.line_id, line]));
+  const garbled = note => (note.line_ids || []).map(id => byId.get(id)).some(line => line &&
+    ((Number.isFinite(line.conf) && line.conf < GARBLED_CONFIDENCE) || SIMPLIFIED_ONLY.test(line.text || "")));
+  return (layout?.notes || []).filter(note => hanOnly(note.text) && !garbled(note))
+    .map(note => ({ note_id: note.note_id, text: note.text }));
 }
 
 // notesByPage: Map(page -> [{ note_id, text }]). outputText: text of every

@@ -9,7 +9,7 @@ import { bestSubstringMatch } from "./ocr-alignment.mjs";
 
 export const GARBLED_CONFIDENCE = 0.6;
 // Simplified-only forms that cannot occur in a traditional-character print.
-const SIMPLIFIED_ONLY = /[务钢贸员门东车们说时国见长为发对这样还进过动问让认应开关给从实现边点该经级杂热亲质际协谁书买卖读写话语计认识议论设许试诗词请谢贝负财货贵贺资赏赐赠轮转软连运迟远违选递遗边达过还迁铁银铜锁镜长门闭问间闲闻阅阔队阳阴阵际陆陈随隐难须顺顾领频题颜风飞饭饮馆马驰驱驻验骑鱼鸟鸡鸣麦齐龙]/u;
+export const SIMPLIFIED_ONLY = /[务钢贸员门东车们说时国见长为发对这样还进过动问让认应开关给从实现边点该经级杂热亲质际协谁书买卖读写话语计认识议论设许试诗词请谢贝负财货贵贺资赏赐赠轮转软连运迟远违选递遗边达过还迁铁银铜锁镜长门闭问间闲闻阅阔队阳阴阵际陆陈随隐难须顺顾领频题颜风飞饭饮馆马驰驱驻验骑鱼鸟鸡鸣麦齐龙]/u;
 const MAIN_ZONES = new Set(["MainZone", "UnclassifiedZone"]);
 const TEXT_ZONES = new Set(["MainZone", "UnclassifiedZone", "InterlinearNoteZone"]);
 const ALIGN_WINDOW = 400;
