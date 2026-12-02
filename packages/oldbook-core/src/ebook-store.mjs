@@ -781,6 +781,14 @@ export function stitchPageNotes(pageBundles) {
   return pageBundles;
 }
 
+// R8.2: a page scanned sideways (wider than tall) in a book of vertical
+// columns is a cover, a library card or a stamp page, not text of the book.
+export function isNonTextPage(page) {
+  const width = Number(page?.width);
+  const height = Number(page?.height);
+  return Number.isFinite(width) && Number.isFinite(height) && height > 0 && width / height > 1.2;
+}
+
 export function attachLayoutPositions(payload, pageBundles) {
   const output = structuredClone(payload || {});
   const mains = new Map();
@@ -2090,6 +2098,7 @@ export class EbookStore {
         : null);
       const chunkEvidence = (index, pageNumber, resultId) => {
         const page = resultMaps[index].get(pageNumber) || { page_number: pageNumber, regions: [] };
+        if (isNonTextPage(page)) return { page_number: pageNumber, volume: page.volume || null, source_page: page.source_page || pageNumber, regions: [], non_text_page: true };
         const layout = layoutMaps[index]?.get(pageNumber);
         return layout ? layoutPageEvidence(layout, page, resultId) : pageEvidence(page, resultId);
       };
@@ -2130,7 +2139,7 @@ export class EbookStore {
       });
       // Main-text completeness uses the line-level OCR layout in every layout mode.
       const completenessLayouts = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
-        .map(layout => [layout.page_number, layoutMainLines(layout)]));
+        .map(layout => [layout.page_number, isNonTextPage(resultMaps[primaryIndex].get(layout.page_number)) ? [] : layoutMainLines(layout)]));
       const missingMainText = (parsed, pageStart, pageEnd) => findMissingMainText({
         pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
         mainLinesByPage: completenessLayouts,
@@ -2139,7 +2148,7 @@ export class EbookStore {
           .map(entryMainText).join("|")
       });
       const completenessNotes = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
-        .map(layout => [layout.page_number, layoutNoteTexts(layout)]));
+        .map(layout => [layout.page_number, isNonTextPage(resultMaps[primaryIndex].get(layout.page_number)) ? [] : layoutNoteTexts(layout)]));
       const missingNoteText = (parsed, pageStart, pageEnd) => findMissingNoteText({
         pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
         notesByPage: completenessNotes,
