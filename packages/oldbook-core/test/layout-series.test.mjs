@@ -65,3 +65,39 @@ test("layout series: an uncounted series is left alone", () => {
   data.entries[0].title = "無題";
   assert.equal(splitCountedSeries(data).entries.length, 1);
 });
+
+// R13 (Vivi, 2026-12-02 20:29): a title the layout layer found that falls in
+// the middle of an entry's lines starts a new poem there (p35 「無題」 after
+// three 咏史 poems, p41 「贈所歡」 after 效元相體).
+const { splitAtLayoutTitles } = await import("../src/series-structure.mjs");
+const titled = () => [{ page_number: 35, context_only: false, results: [{ result_id: "pp-ocrv6", regions: [
+  { evidence_id: "a", role: "main", text: "花顏玉帶擁高城迢遞情人到楚荆" },
+  { evidence_id: "t", role: "title", text: "無題" },
+  { evidence_id: "b", role: "main", text: "倚樹臨樓卧酒鑪清狂判得費工夫" }
+] }] }];
+const mergedPoems = () => ({ entries: [{ kind: "poem", title: "無題", series: null, source_pages: [35, 36],
+  lines: ["花顏玉帶擁高城，", "迢遞情人到楚荆。", "倚樹臨樓卧酒鑪，", "清狂判得費工夫。", "寒輕泥拔金釵飲，", "醉淺佯邀小玉扶。"],
+  notes: [{ text: "注甲", position: { field: "lines", line: 2, offset: 7 }, layout_position: { field: "lines", line: 2, offset: 7 } },
+    { text: "注乙", position: { field: "lines", line: 3, offset: 7 }, layout_position: { field: "lines", line: 3, offset: 7 } }] }] });
+
+test("layout series: a layout title in the middle of an entry starts a new poem there", () => {
+  const out = splitAtLayoutTitles(mergedPoems(), titled());
+  assert.equal(out.entries.length, 2);
+  assert.deepEqual(out.entries[0].lines, ["花顏玉帶擁高城，", "迢遞情人到楚荆。"]);
+  assert.equal(out.entries[0].title, "", "the poem before keeps no borrowed title");
+  assert.equal(out.entries[1].title, "無題");
+  assert.deepEqual(out.entries[1].lines.slice(0, 2), ["倚樹臨樓卧酒鑪，", "清狂判得費工夫。"]);
+  assert.deepEqual(out.entries[0].notes.map(note => note.text), ["注甲"]);
+  assert.deepEqual(out.entries[1].notes.map(note => [note.text, note.position.line, note.layout_position.line]), [["注乙", 1, 1]]);
+});
+
+test("layout series: a title that already starts its entry, or a single stray line, changes nothing", () => {
+  const data = mergedPoems();
+  data.entries[0].lines = data.entries[0].lines.slice(2);
+  data.entries[0].notes = [];
+  assert.equal(splitAtLayoutTitles(data, titled()).entries.length, 1);
+  const stray = mergedPoems();
+  stray.entries[0].lines = ["迢遞情人到楚荆。", ...stray.entries[0].lines.slice(2)];
+  stray.entries[0].notes = [];
+  assert.equal(splitAtLayoutTitles(stray, titled()).entries.length, 1);
+});

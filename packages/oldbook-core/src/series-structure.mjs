@@ -49,3 +49,55 @@ export function splitCountedSeries(payload) {
   });
   return output;
 }
+
+// R13: a title the layout layer found (role=title) that falls inside an
+// entry's lines starts a new poem: the main column right after the title
+// begins one of the entry's lines (not the first two, not the last). The part
+// before keeps no title (it was borrowed from the later poem); the part after
+// takes the layout title. Notes go with their lines.
+const hanOf = value => [...String(value ?? "")].filter(char => /\p{Script=Han}/u.test(char)).join("");
+
+function layoutTitles(pageBundles) {
+  const titles = [];
+  for (const bundle of pageBundles || []) {
+    for (const result of bundle.results || []) {
+      const regions = result.regions || [];
+      regions.forEach((region, index) => {
+        if (region.role !== "title") return;
+        const next = regions.slice(index + 1).find(other => other.role === "main" && hanOf(other.text).length >= 4);
+        if (next) titles.push({ title: hanOf(region.text), start: hanOf(next.text).slice(0, 4), page: bundle.page_number });
+      });
+    }
+  }
+  return titles;
+}
+
+function cutEntry(entry, at, title) {
+  const part = (from, to) => (entry.notes || []).filter(note => {
+    const place = note?.layout_position ?? note?.position;
+    return place?.field === "lines" ? place.line > from && place.line <= to : from === 0;
+  }).map(note => (from === 0 ? note : { ...note, position: shift(note.position, from),
+    ...(note.layout_position ? { layout_position: shift(note.layout_position, from) } : {}),
+    ...(note.candidate_position ? { candidate_position: shift(note.candidate_position, from) } : {}) }));
+  const lines = entry.lines;
+  return [
+    { ...entry, title: entry.title === title ? "" : entry.title, lines: lines.slice(0, at), notes: part(0, at) },
+    { ...entry, action: "create", continuation_of: undefined, title, series: null, lines: lines.slice(at), notes: part(at, lines.length) }
+  ];
+}
+
+export function splitAtLayoutTitles(payload, pageBundles) {
+  const titles = layoutTitles(pageBundles);
+  if (!titles.length) return payload;
+  const output = { ...(payload || {}) };
+  let entries = Array.isArray(payload?.entries) ? payload.entries : [];
+  for (const { title, start } of titles) {
+    entries = entries.flatMap(entry => {
+      const lines = Array.isArray(entry?.lines) ? entry.lines : [];
+      const at = lines.findIndex((line, index) => index >= 2 && index <= lines.length - 2 && hanOf(line).slice(0, 4) === start);
+      return at > 0 ? cutEntry(entry, at, title) : [entry];
+    });
+  }
+  output.entries = entries;
+  return output;
+}
