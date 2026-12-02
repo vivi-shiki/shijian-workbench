@@ -52,6 +52,16 @@ export function findMissingMainText({ pages, mainLinesByPage, outputText }) {
   return diagnostics;
 }
 
+// R10.3: a target page whose layout has main text but which no generated
+// entry names in source_pages lost all its text. This is an error, not a hint.
+export function findEmptyTargetPages({ pages, entries, mainLinesByPage }) {
+  const covered = new Set((entries || []).flatMap(entry => entry?.source_pages || []).map(Number));
+  return pages.filter(page => !covered.has(page) &&
+    (mainLinesByPage.get(page) || []).some(line => hanOnly(line.text).length >= MIN_COLUMN_CHARS && !isNoiseColumn(line)))
+    .map(page => ({ code: "target_page_empty", severity: "error", source_pages: [page],
+      message: `第 ${page} 页有大字正文，但生成结果中没有任何条目来自这一页` }));
+}
+
 // Main-text columns neither OCR could read (see ocr-repair.mjs). They cannot be
 // checked against the output, so each page with one is reported for review.
 export function findUnreadableColumns({ pages, mainLinesByPage }) {
