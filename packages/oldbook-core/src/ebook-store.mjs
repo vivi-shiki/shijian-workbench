@@ -8,7 +8,7 @@ import { atomicJson, safeId } from "./project-store.mjs";
 import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
-import { splitCountedSeries } from "./series-structure.mjs";
+import { splitAtLayoutTitles, splitCountedSeries } from "./series-structure.mjs";
 import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
 import { dropUnprintedRepeats } from "./duplicate-runs.mjs";
 import { entryMainText, findBoundaryGaps, findEmptyTargetPages, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
@@ -2305,6 +2305,7 @@ export class EbookStore {
             }
             if (layoutMode === "lines") parsed = attachLayoutPositions(parsed, bundles);
             parsed = splitCountedSeries(parsed);
+            if (layoutMode === "lines") parsed = splitAtLayoutTitles(parsed, bundles);
             try {
               if (classic) {
                 trimClassicContextOutput(parsed, bundles, pageStart, pageEnd, document);
