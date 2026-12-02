@@ -46,15 +46,45 @@ test("notes gate: a note that does not align with the page OCR is left alone", (
   assert.equal(result.edits.length, 0);
 });
 
-// R7.2: when the two OCRs give two forms of one character, the book's form is
-// the one the block-level OCR keeps (囘 曽 擕 増 内 户 絶 …); the model's
-// standard form is put back to it.
-test("notes gate: a standard form is put back to the variant the second OCR reads", () => {
-  const lines = gateLines(["王次回出所著疑雨集，"], { primary: "王次回出所著疑雨集", secondary: "王次囘出所著疑雨集" });
+// R7.2: when the two OCRs give two forms of one character and the block-level
+// OCR's form is one this book prints (checked on the page images, passed in as
+// printForms), the model's standard form is put back to it. The block-level
+// OCR is not right every time (p33 prints 回, it reads 囘), so without the
+// list nothing is changed.
+test("notes gate: a standard form is put back to a printed variant the second OCR reads", () => {
+  const lines = gateLines(["王次回出所著疑雨集，"], { primary: "王次回出所著疑雨集", secondary: "王次囘出所著疑雨集", printForms: "囘擕" });
   assert.deepEqual(lines.lines, ["王次囘出所著疑雨集，"]);
   assert.equal(lines.reverts[0].kind, "variant");
-  const note = gateNote("李陵詩：攜手上河梁。", { primary: "李陵詩攜手上河梁", secondary: "李陵詩擕手上河梁" });
+  const note = gateNote("李陵詩：攜手上河梁。", { primary: "李陵詩攜手上河梁", secondary: "李陵詩擕手上河梁", printForms: "囘擕" });
   assert.equal(note.text, "李陵詩：擕手上河梁。");
+  const unlisted = gateNote("李陵詩：攜手上河梁。", { primary: "李陵詩攜手上河梁", secondary: "李陵詩擕手上河梁" });
+  assert.equal(unlisted.text, "李陵詩：攜手上河梁。");
+});
+
+// Found on lines-v3 against v4: one OCR alone misreads small characters often,
+// and both OCRs read 日 as 曰 in this print.
+test("notes gate: a character only one OCR reads otherwise is left as the model wrote it", () => {
+  const result = gateNote("張謂詩：紅粉青蛾映楚雲。", { primary: "張謂詩紅粉青蛾映楚雲", secondary: "張謂詩紅粉青蛾映筵雲" });
+  assert.equal(result.text, "張謂詩：紅粉青蛾映楚雲。");
+});
+
+test("notes gate: 日 and 曰 are never changed, whatever the OCRs read", () => {
+  const ocr = "杜陽雜編蓋恐風曰所侵故也";
+  assert.equal(gateNote("《杜陽雜編》：蓋恐風日所侵故也。", { primary: ocr, secondary: ocr }).text, "《杜陽雜編》：蓋恐風日所侵故也。");
+  assert.deepEqual(gateLines(["還愁日炙銷。"], { primary: "還愁曰炙銷", secondary: "還愁曰炙銷" }).lines, ["還愁日炙銷。"]);
+});
+
+test("notes gate: added characters outside 《》 may be text the OCR missed and are kept", () => {
+  const ocr = "司空圖詩品畫橋碧陰綠楊陰下玉驄嘶";
+  const result = gateNote("司空圖《詩品》：畫橋碧陰。孫蕡詩：綠楊陰下玉驄嘶。", { primary: ocr, secondary: ocr });
+  assert.equal(result.text, "司空圖《詩品》：畫橋碧陰。孫蕡詩：綠楊陰下玉驄嘶。");
+  assert.deepEqual(result.edits.map(({ model, kept }) => [model, kept]), [["孫蕡詩", true]]);
+});
+
+test("notes gate: a changed character in a run of differences is not evidence of an edit", () => {
+  const ocr = "粉傅雙鬟本傳敬宏所居舍亭";
+  const result = gateNote("《南史·王裕之傳》：敬宏所居舍亭。", { primary: ocr, secondary: ocr });
+  assert.match(result.text, /^《南史/);
 });
 
 test("notes gate: gateEntries reverts notes too and reports each change", () => {
@@ -71,4 +101,11 @@ test("notes gate: report mode leaves the note as the model wrote it", () => {
     notePrimaryFor: () => page, noteSecondaryFor: () => page, mode: "report" });
   assert.equal(entries[0].notes[0].text, "李商隱詩：心鐵已從干鏌利。");
   assert.equal(warnings[0].code, "unsupported_note_edit");
+});
+
+test("notes gate: in lines too, with a second OCR both must read the other character", () => {
+  const result = gateLines(["猧兒閒取練香薰。"], { primary: "猖兒閒取練香薰", secondary: "猧兒閒取練香薰" });
+  assert.deepEqual(result.lines, ["猧兒閒取練香薰。"]);
+  const unread = gateLines(["猧兒閒取練香薰。"], { primary: "猖兒閒取練香薰", secondary: "某某某某" });
+  assert.deepEqual(unread.lines, ["猧兒閒取練香薰。"]);
 });
