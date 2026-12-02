@@ -9,7 +9,7 @@ import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
 import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
-import { entryMainText, findBoundaryGaps, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
+import { entryMainText, findBoundaryGaps, findEmptyTargetPages, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
 import { isSealReading, repairBookLayouts } from "./ocr-repair.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
 import {
@@ -81,6 +81,10 @@ export function buildRetryMessages(baseMessages, previousContent, diagnostics) {
 export function pickBetterAttempt(current, candidate) {
   if (!current) return candidate;
   if (!candidate) return current;
+  // R10.1: an attempt the completeness check did not run on has no evidence
+  // that it kept every page; it never beats one that was checked.
+  const checked = attempt => attempt.validation?.completeness_checked === true;
+  if (checked(current) !== checked(candidate)) return checked(candidate) ? candidate : current;
   const score = attempt => retryableDiagnostics(attempt.validation?.warnings)
     .reduce((sum, item) => sum + (["main_text_missing", "note_text_missing", "chunk_boundary_text_missing"].includes(item.code) ? (item.missing?.length || 1) : 1), 0);
   return score(candidate) < score(current) ? candidate : current;
@@ -88,6 +92,16 @@ export function pickBetterAttempt(current, candidate) {
 
 function asText(value) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+// R10.2: entries that already lie wholly inside the pages a run regenerates
+// are left from an earlier generation; mergeGenerated adds new entries beside
+// them, and the candidate replaces them. They are not this run's output.
+export function staleEntryIds(entries, start, end) {
+  return new Set((entries || []).filter(entry => {
+    const pages = (entry?.source_pages || []).map(Number);
+    return pages.length && pages.every(page => page >= start && page <= end);
+  }).map(entry => entry.id));
 }
 
 function normalizedText(value) {
@@ -2143,13 +2157,15 @@ export class EbookStore {
         scriptMap: gateScriptMap, printForms: gatePrintForms, printPairs: gatePrintPairs, mode: gateMode
       });
       // Main-text completeness uses the line-level OCR layout in every layout mode.
+      const staleIds = staleEntryIds(document.entries, resumeAt, end);
+      const freshEntries = () => document.entries.filter(entry => !staleIds.has(entry.id));
       const completenessLayouts = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
         .map(layout => [layout.page_number, isNonTextPage(resultMaps[primaryIndex].get(layout.page_number)) ? [] : layoutMainLines(layout)]));
       const missingMainText = (parsed, pageStart, pageEnd) => findMissingMainText({
         pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
         mainLinesByPage: completenessLayouts,
         outputText: [...(Array.isArray(parsed?.entries) ? parsed.entries : []),
-          ...document.entries.filter(entry => entry.source_pages?.some(page => page >= pageStart - 1 && page <= pageEnd))]
+          ...freshEntries().filter(entry => entry.source_pages?.some(page => page >= pageStart - 1 && page <= pageEnd))]
           .map(entryMainText).join("|")
       });
       const completenessNotes = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))
@@ -2158,7 +2174,7 @@ export class EbookStore {
         pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
         notesByPage: completenessNotes,
         outputText: [...(Array.isArray(parsed?.entries) ? parsed.entries : []),
-          ...document.entries.filter(entry => entry.source_pages?.some(page => page >= pageStart - 1 && page <= pageEnd + 1))]
+          ...freshEntries().filter(entry => entry.source_pages?.some(page => page >= pageStart - 1 && page <= pageEnd + 1))]
           .flatMap(entry => (Array.isArray(entry?.notes) ? entry.notes : []).map(note => (typeof note === "string" ? note : note?.text) || "")).join("|")
       });
       const processChunk = async (pageStart, pageEnd, adaptiveDepth = 0) => {
@@ -2298,22 +2314,24 @@ export class EbookStore {
                 const layoutWarnings = checkLinesAgainstLayout(parsed, bundles);
                 if (layoutWarnings.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...layoutWarnings] };
               }
-              if (!classic) {
-                const boundary = pageStart > 1 && document.entries.some(entry => entry.source_pages?.includes(pageStart - 1))
-                  ? findBoundaryGaps({ page: pageStart - 1, mainLinesByPage: completenessLayouts,
-                    outputText: [...(Array.isArray(parsed?.entries) ? parsed.entries : []),
-                      ...document.entries.filter(entry => entry.source_pages?.some(page => page >= pageStart - 2 && page <= pageEnd))]
-                      .map(entryMainText).join("|") })
-                  : [];
-                const missing = [...missingMainText(parsed, pageStart, pageEnd), ...missingNoteText(parsed, pageStart, pageEnd), ...boundary, ...findUnreadableColumns({
-                  pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
-                  mainLinesByPage: completenessLayouts })];
-                if (missing.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...missing] };
-              }
             } catch (error) {
               if (!error.diagnostics) error.diagnostics = [{ code: "invalid_candidate", message: error.message }];
               validation = { ok: true, mode: "warnings", bypassed: true, warnings: error.diagnostics,
                 entries: Array.isArray(parsed.entries) ? parsed.entries.length : 0 };
+            }
+            // R10.1: the completeness check runs on every attempt, also one whose
+            // structure check failed, so a retry is never chosen for skipping it.
+            if (!classic) {
+              const boundary = pageStart > 1 && freshEntries().some(entry => entry.source_pages?.includes(pageStart - 1))
+                ? findBoundaryGaps({ page: pageStart - 1, mainLinesByPage: completenessLayouts,
+                  outputText: [...(Array.isArray(parsed?.entries) ? parsed.entries : []),
+                    ...freshEntries().filter(entry => entry.source_pages?.some(page => page >= pageStart - 2 && page <= pageEnd))]
+                    .map(entryMainText).join("|") })
+                : [];
+              const missing = [...missingMainText(parsed, pageStart, pageEnd), ...missingNoteText(parsed, pageStart, pageEnd), ...boundary, ...findUnreadableColumns({
+                pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
+                mainLinesByPage: completenessLayouts })];
+              validation = { ...validation, completeness_checked: true, warnings: [...(validation.warnings || []), ...missing] };
             }
             if (runRecord) {
               await this.history.recordRunStep(id, runRecord.id, {
@@ -2409,8 +2427,12 @@ export class EbookStore {
         finalValidation = { ok: true, mode: "warnings", bypassed: true, entries: document.entries.length,
           warnings: error.diagnostics || [{ code: "invalid_document_candidate", message: error.message }] };
       }
+      // R10.3: a target page with main text that no entry came from is lost.
+      const emptyPages = pipeline === CLASSIC_POETRY_PIPELINE ? [] : findEmptyTargetPages({
+        pages: Array.from({ length: end - resumeAt + 1 }, (_, index) => resumeAt + index),
+        entries: freshEntries(), mainLinesByPage: completenessLayouts });
       finalValidation = { ...finalValidation, ok: true, mode: "warnings",
-        warnings: finalValidation.warnings || [] };
+        warnings: [...(finalValidation.warnings || []), ...emptyPages] };
       appendValidationIssues(document, finalValidation.warnings, start, end);
       validateEbook(document, id);
       document.generation.status = "complete";
