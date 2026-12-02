@@ -38,3 +38,9 @@ test("note completeness: a missing note makes the chunk retry, and fewer missing
   const better = { validation: { warnings: [{ ...warning, missing: warning.missing.slice(0, 1) }] } };
   assert.equal(pickBetterAttempt(worse, better), better);
 });
+
+test("note completeness: notes with a line the OCR read badly (a seal under the text) are not checked", () => {
+  const layout = { lines: [{ line_id: "l1", text: "创务贸全创品居局贸", conf: 0.4 }, { line_id: "l2", text: "李商隱詩只應不憚牽牛妬", conf: 0.98 }],
+    notes: [{ note_id: "n1", text: "创务贸全创品居局贸", line_ids: ["l1"] }, { note_id: "n2", text: "李商隱詩只應不憚牽牛妬", line_ids: ["l2"] }] };
+  assert.deepEqual(layoutNoteTexts(layout).map(note => note.note_id), ["n2"]);
+});
