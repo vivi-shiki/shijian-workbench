@@ -2101,8 +2101,10 @@ export class EbookStore {
       const gateScriptMap = gateMode === "off" ? {} : (await readOptionalJson("references/script-map.json")) || {};
       const gateInverse = inverseScriptMap(gateScriptMap);
       // Variant forms this book prints, checked on the page images (R7.2), e.g.
-      // { "chars": "曽擕増厠内户絶呉横" }. Without the file no variant is changed.
-      const gatePrintForms = gateMode === "off" ? "" : String((await readOptionalJson("references/print-forms.json"))?.chars || "");
+      // { "chars": "呉横絶…", "pairs": { "略": "畧" } }. Without the file no variant is changed.
+      const printFormsFile = gateMode === "off" ? null : await readOptionalJson("references/print-forms.json");
+      const gatePrintForms = String(printFormsFile?.chars || "");
+      const gatePrintPairs = printFormsFile?.pairs && typeof printFormsFile.pairs === "object" ? printFormsFile.pairs : {};
       const toSimplified = text => [...String(text || "")].map(char => gateInverse[char] || char).join("");
       const primaryIndex = Math.max(0, loaded.findIndex(result => isLineLevelResult(result)));
       const pageText = (index, pageNumber, mainOnly) => {
@@ -2124,7 +2126,7 @@ export class EbookStore {
             lines: (entry.lines || []).map(toSimplified) }, gateReference, { limit: 1 })[0];
           return best && best.score >= 0.5 ? best.text : "";
         },
-        scriptMap: gateScriptMap, printForms: gatePrintForms, mode: gateMode
+        scriptMap: gateScriptMap, printForms: gatePrintForms, printPairs: gatePrintPairs, mode: gateMode
       });
       // Main-text completeness uses the line-level OCR layout in every layout mode.
       const completenessLayouts = new Map((layoutMaps[primaryIndex] ? [...layoutMaps[primaryIndex].values()] : repairedBookLayout(primaryIndex))

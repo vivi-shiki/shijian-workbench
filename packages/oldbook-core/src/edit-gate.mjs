@@ -8,6 +8,10 @@ import { foldVariants } from "./variant-chars.mjs";
 
 const isHan = char => /\p{Script=Han}/u.test(char);
 const sameCharacter = (a, b) => a !== b && foldVariants(a) === foldVariants(b);
+// printed: the form an OCR reads; standard: what the model wrote. A variant the
+// book prints is either in printForms (general variant table) or a project pair.
+const printedVariant = (printed, standard, printForms, printPairs) =>
+  printed !== standard && ((printForms.includes(printed) && sameCharacter(printed, standard)) || printPairs?.[standard] === printed);
 // Pairs both OCRs confuse in this kind of print (日 tall, 曰 wide): the OCR is
 // no evidence against the model here, so the gate leaves them alone.
 const OCR_UNRELIABLE = new Set(["日曰", "曰日"]);
@@ -85,7 +89,7 @@ export function alignLocal(query, target, equal = (a, b) => a === b) {
 // lines: the model's lines for one entry. primary: PP-OCR main text of the
 // entry's pages. secondary: the other OCR's text. reference: reference-edition
 // text (may be another script), scriptMap: learnScriptMap output.
-export function gateLines(lines, { primary = "", secondary = "", reference = "", scriptMap = {}, printForms = "", minAligned = 0.6 } = {}) {
+export function gateLines(lines, { primary = "", secondary = "", reference = "", scriptMap = {}, printForms = "", printPairs = {}, minAligned = 0.6 } = {}) {
   const model = [...hanOnly(lines.join(""))];
   if (!model.length || !primary) return { lines, reverts: [] };
   const p = [...hanOnly(primary)];
@@ -103,7 +107,7 @@ export function gateLines(lines, { primary = "", secondary = "", reference = "",
     const vj = toV.mapping[index] ?? -1;
     // R7.2: the two OCRs give two forms of one character; the block-level OCR
     // keeps the book's form, the model wrote the standard one.
-    if (pj >= 0 && p[pj] === char && vj >= 0 && printForms.includes(v[vj]) && sameCharacter(v[vj], char)) {
+    if (pj >= 0 && p[pj] === char && vj >= 0 && printedVariant(v[vj], char, printForms, printPairs)) {
       fixed[index] = v[vj];
       reverts.push({ index, kind: "variant", from: char, to: v[vj], secondary: v[vj], reference: null });
       return;
@@ -153,7 +157,9 @@ export function alignFit(query, target) {
     }
   }
   let j = 0;
-  for (let k = 1; k <= t.length; k += 1) if (cost[q.length * cols + k] < cost[q.length * cols + j]) j = k;
+  // Ties go to the later end, so a changed last character pairs with the OCR
+  // character rather than counting as added.
+  for (let k = 1; k <= t.length; k += 1) if (cost[q.length * cols + k] <= cost[q.length * cols + j]) j = k;
   const mapping = new Array(q.length).fill(-1);
   let i = q.length;
   let matched = 0;
@@ -186,7 +192,7 @@ function tidyNote(text) {
 // the model supplied: they are reported, not taken out.
 export const MAX_REMOVED_RUN = 8;
 
-export function gateNote(text, { primary = "", secondary = "", printForms = "", minAligned = 0.5 } = {}) {
+export function gateNote(text, { primary = "", secondary = "", printForms = "", printPairs = {}, minAligned = 0.5 } = {}) {
   const model = [...hanOnly(text)];
   if (!model.length) return { text, edits: [] };
   const p = [...hanOnly(primary)];
@@ -217,9 +223,10 @@ export function gateNote(text, { primary = "", secondary = "", printForms = "", 
       fixed[index] = pc;
       edits.push({ kind: "substitution", index, model: char, ocr: pc });
     }
-    if (fixed[index] === pc && vc && printForms.includes(vc) && sameCharacter(vc, fixed[index])) {
-      edits.push({ kind: "variant", index, model: fixed[index], ocr: vc });
-      fixed[index] = vc;
+    const printed = [vc, pc].find(read => read && printedVariant(read, fixed[index], printForms, printPairs));
+    if (printed) {
+      edits.push({ kind: "variant", index, model: fixed[index], ocr: printed });
+      fixed[index] = printed;
     }
   });
   // Which Han characters the model put inside 《…》: a title the model supplied
@@ -258,14 +265,14 @@ export function gateNote(text, { primary = "", secondary = "", printForms = "", 
 // character. Lines are checked against main-text OCR (primaryFor/secondaryFor),
 // notes against the whole page OCR (notePrimaryFor/noteSecondaryFor).
 export function gateEntries(entries, { primaryFor, secondaryFor, notePrimaryFor = null, noteSecondaryFor = null,
-  findReference = () => "", scriptMap = {}, printForms = "", mode = "report" } = {}) {
+  findReference = () => "", scriptMap = {}, printForms = "", printPairs = {}, mode = "report" } = {}) {
   const warnings = [];
   (Array.isArray(entries) ? entries : []).forEach((entry, entryIndex) => {
     const pages = (entry?.source_pages || []).map(Number);
     if (Array.isArray(entry?.lines) && entry.lines.length) {
       const result = gateLines(entry.lines, {
         primary: pages.map(primaryFor).join(""), secondary: pages.map(secondaryFor).join(""),
-        reference: findReference(entry) || "", scriptMap, printForms
+        reference: findReference(entry) || "", scriptMap, printForms, printPairs
       });
       if (result.reverts.length) {
         if (mode === "revert") entry.lines = result.lines;
@@ -280,7 +287,7 @@ export function gateEntries(entries, { primaryFor, secondaryFor, notePrimaryFor 
     const changed = [];
     entry.notes.forEach((note, noteIndex) => {
       if (!note || typeof note !== "object" || !note.text) return;
-      const result = gateNote(note.text, { primary, secondary, printForms });
+      const result = gateNote(note.text, { primary, secondary, printForms, printPairs });
       if (!result.edits.length) return;
       if (mode === "revert") note.text = result.text;
       changed.push({ note: noteIndex + 1, edits: result.edits.map(({ kind, model, ocr, kept }) => ({ kind, model, ocr, ...(kept ? { kept } : {}) })) });
