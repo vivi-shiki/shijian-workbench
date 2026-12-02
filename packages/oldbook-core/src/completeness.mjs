@@ -103,3 +103,11 @@ export function findMissingNoteText({ pages, notesByPage, outputText }) {
   }
   return diagnostics;
 }
+
+// R7.5: after a chunk is merged, the page it shares with the previous chunk is
+// checked again; main text lost in the hand-over is reported for a retry.
+export function findBoundaryGaps({ page, mainLinesByPage, outputText }) {
+  return findMissingMainText({ pages: [page], mainLinesByPage, outputText }).map(item => ({ ...item,
+    code: "chunk_boundary_text_missing",
+    message: `第 ${page} 页（与上一块交接的页）有 ${item.missing.length} 列大字正文在合并后缺失：${item.missing.map(entry => entry.text).join(" / ")}` }));
+}

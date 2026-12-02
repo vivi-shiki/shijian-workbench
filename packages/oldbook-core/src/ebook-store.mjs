@@ -9,7 +9,7 @@ import { hashJson } from "./change-history.mjs";
 import { buildCandidateOutput, EbookCandidates } from "./ebook-candidates.mjs";
 import { findReferenceVerses } from "./poetry-reference.mjs";
 import { editGateMode, gateEntries, inverseScriptMap } from "./edit-gate.mjs";
-import { entryMainText, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
+import { entryMainText, findBoundaryGaps, findMissingMainText, findMissingNoteText, findUnreadableColumns, layoutMainLines, layoutNoteTexts } from "./completeness.mjs";
 import { repairBookLayouts } from "./ocr-repair.mjs";
 import { validateGeneratedChunk, validateGeneratedDocument } from "./ebook-generation-validation.mjs";
 import {
@@ -62,7 +62,7 @@ export function warningOnlyGenerationPolicy(env = process.env) {
 export const RETRYABLE_DIAGNOSTIC_CODES = Object.freeze([
   "regulated_verse_line_width", "regulated_verse_line_count", "missing_line_punctuation",
   "title_matches_first_line", "duplicate_line", "continuation_overlap", "context_leak", "invalid_candidate",
-  "note_text_in_lines", "main_text_missing", "note_text_missing"
+  "note_text_in_lines", "main_text_missing", "note_text_missing", "chunk_boundary_text_missing"
 ]);
 
 export function retryableDiagnostics(warnings) {
@@ -82,7 +82,7 @@ export function pickBetterAttempt(current, candidate) {
   if (!current) return candidate;
   if (!candidate) return current;
   const score = attempt => retryableDiagnostics(attempt.validation?.warnings)
-    .reduce((sum, item) => sum + (["main_text_missing", "note_text_missing"].includes(item.code) ? (item.missing?.length || 1) : 1), 0);
+    .reduce((sum, item) => sum + (["main_text_missing", "note_text_missing", "chunk_boundary_text_missing"].includes(item.code) ? (item.missing?.length || 1) : 1), 0);
   return score(candidate) < score(current) ? candidate : current;
 }
 
@@ -752,6 +752,35 @@ function locateInLines(lines, lineHan, joined, mainText, offset) {
 // Records where each note physically sits on the page (layout_position),
 // next to the model's semantic position. The page position comes from the
 // layout layer: the main text the note follows plus the characters before it.
+// R7.4: a note the page break cuts in two reaches the model whole. The half at
+// the top of the next page is joined to the note it continues (or, when the
+// previous page ends with main text, placed after its last character).
+export function stitchPageNotes(pageBundles) {
+  const bundles = [...(pageBundles || [])].sort((a, b) => a.page_number - b.page_number);
+  for (let index = 1; index < bundles.length; index += 1) {
+    const previous = bundles[index - 1];
+    const current = bundles[index];
+    if (current.page_number !== previous.page_number + 1) continue;
+    for (const result of current.results || []) {
+      const regions = result.regions || [];
+      const first = regions.find(region => ["main", "note"].includes(region.role));
+      if (!first || first.role !== "note" || !first.continues_from_previous_page) continue;
+      const before = (previous.results || []).find(other => other.result_id === result.result_id);
+      const last = [...(before?.regions || [])].reverse().find(region => ["main", "note"].includes(region.role));
+      if (!last) continue;
+      if (last.role === "note") {
+        last.text = `${last.text}${first.text}`;
+        last.continued_on = [...(last.continued_on || []), first.evidence_id];
+        Object.assign(first, { role: "note_continued", text: "", continues: last.evidence_id });
+      } else {
+        Object.assign(first, { after: last.evidence_id, offset: hanChars(last.text).length });
+      }
+      delete first.continues_from_previous_page;
+    }
+  }
+  return pageBundles;
+}
+
 export function attachLayoutPositions(payload, pageBundles) {
   const output = structuredClone(payload || {});
   const mains = new Map();
@@ -1153,7 +1182,7 @@ export function buildClassicRetryPrompt(diagnostics) {
     "上一候选存在程序可以确定的问题。请按原规则重新生成同一目标批次的完整 JSON，不得输出解释。",
     "只根据双 OCR 和版面证据修正，不得为满足句数或字数而补造、复制、挪用正文。",
     "若完整作品实际只有四句，应按绝句判断；只有八句且每句字数相符时才能判为律诗。超过固定句数时即使 boundary_state=open 也不得沿用绝句或律诗体裁。证据不足时 form 留空并在 issues 记录，不要用错误体裁强行闭合。",
-    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。note_text_in_lines 表示 lines 中列出的诗句文字只出现在版面判定的夹注（role=note）中：把它移回对应的 notes，lines 只保留 role=main 的大字正文。main_text_missing 表示版面判定的大字正文列（missing 中列出 OCR 读法）没有出现在结果里：回查对应页证据，把遗漏的诗句、题名或散文按原位置补进相应条目；若确认是印章、页码、刊记等不属于正文的文字，可以不补，并在 issues 中说明。note_text_missing 表示版面判定的双行小字注（missing 中列出 OCR 读法）没有出现在任何 notes 里：回查对应页证据，把这条注按原书文字补进它所属条目的 notes（题下注、组诗题注也一样），不得放进 lines。",
+    "title_matches_first_line 表示首句被误当题名：没有独立题名证据时 title 必须留空。duplicate_line 表示正文重复：回查 OCR 后只保留有证据的唯一位置。continuation_overlap 表示续接时再次输出了开放条目中已有的诗句：只输出目标页新增部分。regulated_verse_line_width 表示诗句尚未逐句拆开、混入注文，或把散文式长题序误放进了 lines；真正的诗句按一个完整诗句一个 lines 元素重新分开，题序按版面移入 title、subtitle 或相应散文字段，严禁把题序切碎凑字数。missing_line_punctuation 表示逐句后仍缺现代标点。note_text_in_lines 表示 lines 中列出的诗句文字只出现在版面判定的夹注（role=note）中：把它移回对应的 notes，lines 只保留 role=main 的大字正文。main_text_missing 表示版面判定的大字正文列（missing 中列出 OCR 读法）没有出现在结果里：回查对应页证据，把遗漏的诗句、题名或散文按原位置补进相应条目；若确认是印章、页码、刊记等不属于正文的文字，可以不补，并在 issues 中说明。note_text_missing 表示版面判定的双行小字注（missing 中列出 OCR 读法）没有出现在任何 notes 里：回查对应页证据，把这条注按原书文字补进它所属条目的 notes（题下注、组诗题注也一样），不得放进 lines。chunk_boundary_text_missing 表示与上一块交接的那一页有大字正文在合并后缺失：若它属于跨页续接的开放条目，用 continuation_of 把缺的诗句按原位置补回该条目。",
     `机器诊断：${JSON.stringify(safeDiagnostics)}`
   ].join("\n");
 }
@@ -2130,6 +2159,7 @@ export class EbookStore {
             }))
           });
         }
+        if (layoutMode === "lines") stitchPageNotes(bundles);
         const openEntryIds = (document.generation.open_entries || []).filter(entryId => {
           const entry = document.entries.find(item => item.id === entryId);
           return Math.max(...(entry?.source_pages || [0])) >= pageStart - 1;
@@ -2253,7 +2283,13 @@ export class EbookStore {
                 if (layoutWarnings.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...layoutWarnings] };
               }
               if (!classic) {
-                const missing = [...missingMainText(parsed, pageStart, pageEnd), ...missingNoteText(parsed, pageStart, pageEnd), ...findUnreadableColumns({
+                const boundary = pageStart > 1 && document.entries.some(entry => entry.source_pages?.includes(pageStart - 1))
+                  ? findBoundaryGaps({ page: pageStart - 1, mainLinesByPage: completenessLayouts,
+                    outputText: [...(Array.isArray(parsed?.entries) ? parsed.entries : []),
+                      ...document.entries.filter(entry => entry.source_pages?.some(page => page >= pageStart - 2 && page <= pageEnd))]
+                      .map(entryMainText).join("|") })
+                  : [];
+                const missing = [...missingMainText(parsed, pageStart, pageEnd), ...missingNoteText(parsed, pageStart, pageEnd), ...boundary, ...findUnreadableColumns({
                   pages: Array.from({ length: pageEnd - pageStart + 1 }, (_, index) => pageStart + index),
                   mainLinesByPage: completenessLayouts })];
                 if (missing.length) validation = { ...validation, warnings: [...(validation.warnings || []), ...missing] };
