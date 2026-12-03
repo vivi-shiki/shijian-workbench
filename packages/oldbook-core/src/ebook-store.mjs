@@ -365,8 +365,8 @@ export function emptyEbook(project) {
       page_range: { start: 1, end: Math.min(30, project.results?.[0]?.page_count || 30) }
     },
     generation: {
-      provider: "siliconflow",
-      model: process.env.SILICONFLOW_MODEL || DEFAULT_MODEL,
+      provider: llmEndpointFromEnv().provider,
+      model: llmEndpointFromEnv().model,
       status: "not_started",
       chunk_size: DEFAULT_CHUNK_SIZE,
       completed_through: 0,
@@ -1410,7 +1410,27 @@ function envPositiveInt(value) {
 // to take the whole budget and leave the answer short (pages lost at the end).
 const MIN_ANSWER_TOKENS = 16384;
 
+// R16: Gemini through its OpenAI-compatible endpoint, chosen with
+// OLDBOOK_LLM_PROVIDER=gemini; everything else stays on SiliconFlow.
+const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+const GEMINI_DEFAULT_MODEL = "gemini-3.1-pro-preview";
+const isGemini = env => String(env?.OLDBOOK_LLM_PROVIDER || "").trim() === "gemini";
+
+export function llmEndpointFromEnv(env = process.env) {
+  if (isGemini(env)) {
+    return { provider: "gemini", api_key: env.GEMINI_API_KEY || "", base_url: env.GEMINI_BASE_URL || GEMINI_BASE_URL,
+      model: env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL };
+  }
+  return { provider: "siliconflow", api_key: env.SILICONFLOW_API_KEY || "", base_url: env.SILICONFLOW_BASE_URL || DEFAULT_BASE_URL,
+    model: env.SILICONFLOW_MODEL || DEFAULT_MODEL };
+}
+
 export function siliconFlowGenerationConfig(env = process.env) {
+  if (isGemini(env)) {
+    return { provider: "gemini", reasoning_effort: String(env.GEMINI_REASONING_EFFORT || "high").trim(),
+      max_tokens: envPositiveInt(env.GEMINI_MAX_TOKENS) || 65536,
+      timeout_ms: envPositiveInt(env.SILICONFLOW_TIMEOUT_MS) || DEFAULT_REQUEST_TIMEOUT_MS };
+  }
   const enableThinking = envFlag(env.SILICONFLOW_ENABLE_THINKING, true);
   const thinkingBudget = enableThinking ? envPositiveInt(env.SILICONFLOW_THINKING_BUDGET) || 16384 : null;
   const requested = envPositiveInt(env.SILICONFLOW_MAX_TOKENS) || (enableThinking ? 32768 : 8192);
@@ -1460,7 +1480,13 @@ export async function readChatCompletion(response) {
   return { content, usage, finish_reason: finish };
 }
 
-export function buildSiliconFlowRequestVariants({ model, messages, max_tokens: maxTokens, enable_thinking: enableThinking = false, thinking_budget: thinkingBudget = null }) {
+export function buildSiliconFlowRequestVariants({ model, messages, max_tokens: maxTokens, enable_thinking: enableThinking = false, thinking_budget: thinkingBudget = null, provider = "siliconflow", reasoning_effort: reasoningEffort = null }) {
+  if (provider === "gemini") {
+    // R16: Gemini 3 runs at its default temperature; thinking is set by effort.
+    const gemini = { model, messages, max_tokens: maxTokens, stream: true, stream_options: { include_usage: true },
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}) };
+    return [{ ...gemini, response_format: { type: "json_object" } }, gemini];
+  }
   // R15: streamed, so the response headers arrive at once even when the model
   // thinks for many minutes (Node's fetch gives up on headers after 300 s).
   const common = { model, messages, temperature: 0.1, max_tokens: maxTokens, enable_thinking: Boolean(enableThinking),
@@ -1691,11 +1717,12 @@ export class EbookStore {
   }
 
   config() {
+    const endpoint = llmEndpointFromEnv();
     return {
-      provider: "siliconflow",
-      configured: Boolean(process.env.SILICONFLOW_API_KEY),
-      base_url: process.env.SILICONFLOW_BASE_URL || DEFAULT_BASE_URL,
-      model: process.env.SILICONFLOW_MODEL || DEFAULT_MODEL,
+      provider: endpoint.provider,
+      configured: Boolean(endpoint.api_key),
+      base_url: endpoint.base_url,
+      model: endpoint.model,
       chunk_size: DEFAULT_CHUNK_SIZE,
       context_overlap: DEFAULT_CONTEXT_OVERLAP,
       ...warningOnlyGenerationPolicy(),
@@ -1751,7 +1778,7 @@ export class EbookStore {
     }
     const config = this.config();
     if (!config.configured) {
-      throw Object.assign(new Error("未配置 SILICONFLOW_API_KEY，请在 .env.local 中设置后重启 API"), { status: 400 });
+      throw Object.assign(new Error("未配置模型 API Key（SILICONFLOW_API_KEY 或 GEMINI_API_KEY），请在 .env.local 中设置后重启 API"), { status: 400 });
     }
     const requestedPage = Number(options.page_number);
     const pageStart = Number(options.start_page ?? requestedPage);
@@ -1871,7 +1898,7 @@ export class EbookStore {
       });
 
       const response = await siliconFlowRequest({
-        apiKey: process.env.SILICONFLOW_API_KEY,
+        apiKey: llmEndpointFromEnv().api_key,
         baseUrl: config.base_url,
         model,
         maxTokens: siliconFlowGenerationConfig().max_tokens,
@@ -2007,7 +2034,7 @@ export class EbookStore {
     if (this.running.has(id) || this.writes.has(id)) throw Object.assign(new Error("该项目正在生成或保存，请稍后再试"), { status: 409 });
     const config = this.config();
     if (!config.configured) {
-      throw Object.assign(new Error("未配置 SILICONFLOW_API_KEY，请在 .env.local 中设置后重启 API"), { status: 400 });
+      throw Object.assign(new Error("未配置模型 API Key（SILICONFLOW_API_KEY 或 GEMINI_API_KEY），请在 .env.local 中设置后重启 API"), { status: 400 });
     }
     this.running.add(id);
 
@@ -2261,7 +2288,7 @@ export class EbookStore {
           }
           try {
             const triPass = await runTriPassChunk({
-              apiKey: process.env.SILICONFLOW_API_KEY,
+              apiKey: llmEndpointFromEnv().api_key,
               baseUrl: config.base_url,
               model,
               maxTokens: Math.max(16384, siliconFlowGenerationConfig().max_tokens),
@@ -2301,7 +2328,7 @@ export class EbookStore {
             let response;
             try {
               response = await siliconFlowRequest({
-                apiKey: process.env.SILICONFLOW_API_KEY,
+                apiKey: llmEndpointFromEnv().api_key,
                 baseUrl: config.base_url,
                 model,
                 maxTokens: siliconFlowGenerationConfig().max_tokens,
