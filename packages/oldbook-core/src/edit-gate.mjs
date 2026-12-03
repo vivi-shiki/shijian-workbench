@@ -5,6 +5,7 @@
 // also taken out. Deletions are left alone; structure is not the gate's job.
 
 import { foldVariants } from "./variant-chars.mjs";
+import { isSimplifiedOf, simplifiedOf } from "./script-forms.mjs";
 
 const isHan = char => /\p{Script=Han}/u.test(char);
 const sameCharacter = (a, b) => a !== b && foldVariants(a) === foldVariants(b);
@@ -260,6 +261,46 @@ export function gateNote(text, { primary = "", secondary = "", printForms = "", 
   return { text: tidyNote(out), edits };
 }
 
+// R17: characters the model wrote as the simplified form of what an OCR reads
+// at that place go back to the OCR's character, whatever their neighbours (a
+// whole note rewritten in simplified characters would not align otherwise).
+// A pair that is also a print variant (户/戶) is left to the variant rules.
+export function restoreScript(text, { primary = "", secondary = "", minAligned = 0.5 } = {}) {
+  const model = [...hanOnly(text)];
+  if (!model.length) return { text, restored: [] };
+  const fold = chars => chars.map(simplifiedOf).join("");
+  const folded = fold(model);
+  const sources = [primary, secondary].map(source => [...hanOnly(source)]).filter(source => source.length).map(source => {
+    const { mapping } = alignFit(folded, fold(source));
+    const matched = mapping.filter((j, index) => j >= 0 && simplifiedOf(source[j]) === simplifiedOf(model[index])).length;
+    return matched >= Math.max(4, model.length * minAligned) ? { source, mapping } : null;
+  }).filter(Boolean);
+  if (!sources.length) return { text, restored: [] };
+  const fixed = [...model];
+  const restored = [];
+  model.forEach((char, index) => {
+    for (const { source, mapping } of sources) {
+      const ocr = mapping[index] >= 0 ? source[mapping[index]] : null;
+      if (ocr && isSimplifiedOf(char, ocr) && foldVariants(char) !== foldVariants(ocr)) {
+        fixed[index] = ocr;
+        restored.push({ index, model: char, ocr });
+        return;
+      }
+    }
+  });
+  if (!restored.length) return { text, restored };
+  let cursor = 0;
+  return { text: [...String(text)].map(char => (isHan(char) ? fixed[cursor++] : char)).join(""), restored };
+}
+
+function restoreLines(lines, options) {
+  // Lines are restored as one text so a short line still aligns; the line
+  // breaks are kept with a separator no line contains.
+  const SEPARATOR = "\u0001";
+  const result = restoreScript(lines.join(SEPARATOR), options);
+  return { lines: result.restored.length ? result.text.split(SEPARATOR) : lines, restored: result.restored };
+}
+
 // Gate every generated entry of a chunk. mode "report" leaves the text as the
 // model wrote it and returns warnings; mode "revert" also restores the OCR
 // character. Lines are checked against main-text OCR (primaryFor/secondaryFor),
@@ -269,6 +310,27 @@ export function gateEntries(entries, { primaryFor, secondaryFor, notePrimaryFor 
   const warnings = [];
   (Array.isArray(entries) ? entries : []).forEach((entry, entryIndex) => {
     const pages = (entry?.source_pages || []).map(Number);
+    // R17 first, so the other rules compare like with like.
+    let restoredCount = 0;
+    if (Array.isArray(entry?.lines) && entry.lines.length && primaryFor) {
+      const result = restoreLines(entry.lines, { primary: pages.map(primaryFor).join(""), secondary: secondaryFor ? pages.map(secondaryFor).join("") : "" });
+      restoredCount += result.restored.length;
+      if (mode === "revert") entry.lines = result.lines;
+    }
+    if (notePrimaryFor && Array.isArray(entry?.notes)) {
+      const primary = pages.map(notePrimaryFor).join("");
+      const secondary = noteSecondaryFor ? pages.map(noteSecondaryFor).join("") : "";
+      for (const note of entry.notes) {
+        if (!note || typeof note !== "object" || !note.text) continue;
+        const result = restoreScript(note.text, { primary, secondary });
+        restoredCount += result.restored.length;
+        if (mode === "revert") note.text = result.text;
+      }
+    }
+    if (restoredCount) {
+      warnings.push({ code: "simplified_script", entry_index: entryIndex, source_pages: pages, restored: restoredCount,
+        message: mode === "revert" ? `模型把 ${restoredCount} 个字写成了简体，已按 OCR 改回原书字形` : `模型把 ${restoredCount} 个字写成了简体，请复核` });
+    }
     if (Array.isArray(entry?.lines) && entry.lines.length) {
       const result = gateLines(entry.lines, {
         primary: pages.map(primaryFor).join(""), secondary: pages.map(secondaryFor).join(""),
