@@ -3,9 +3,9 @@
 //     -> { json, text, usage, model, provider, thinking_tokens, stop_reason }
 // API keys stay inside the client: describe() and errors never include them.
 
-import { buildSiliconFlowRequestVariants, parseModelJson, siliconFlowGenerationConfig } from "./ebook-store.mjs";
+import { buildSiliconFlowRequestVariants, llmEndpointFromEnv, parseModelJson, siliconFlowGenerationConfig } from "./ebook-store.mjs";
 
-export const LLM_PROVIDERS = Object.freeze(["siliconflow", "anthropic"]);
+export const LLM_PROVIDERS = Object.freeze(["siliconflow", "anthropic", "gemini"]);
 const DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5";
 const DEFAULT_SILICONFLOW_MODEL = "deepseek-ai/DeepSeek-V3.2";
 const DEFAULT_SILICONFLOW_BASE_URL = "https://api.siliconflow.cn/v1";
@@ -15,6 +15,11 @@ export function llmConfigFromEnv(env = process.env) {
   if (!LLM_PROVIDERS.includes(provider)) throw new Error(`Unknown LLM provider: ${provider}`);
   if (provider === "anthropic") {
     return { provider, apiKey: env.ANTHROPIC_API_KEY || "", model: env.ANTHROPIC_MODEL || DEFAULT_ANTHROPIC_MODEL };
+  }
+  if (provider === "gemini") {
+    // R16: Gemini speaks the same OpenAI-style chat completions protocol.
+    const endpoint = llmEndpointFromEnv(env);
+    return { provider, apiKey: endpoint.api_key, baseUrl: endpoint.base_url, model: endpoint.model, generation: siliconFlowGenerationConfig(env) };
   }
   return {
     provider, apiKey: env.SILICONFLOW_API_KEY || "",
@@ -79,8 +84,9 @@ function siliconFlowProvider(config) {
   const fetchImpl = config.fetchImpl || globalThis.fetch;
   const generation = config.generation || siliconFlowGenerationConfig();
   const endpoint = `${String(config.baseUrl || DEFAULT_SILICONFLOW_BASE_URL).replace(/\/$/, "")}/chat/completions`;
+  const provider = config.provider === "gemini" ? "gemini" : "siliconflow";
   return {
-    describe: () => ({ provider: "siliconflow", model, configured: Boolean(config.apiKey) }),
+    describe: () => ({ provider, model, configured: Boolean(config.apiKey) }),
     async generateJson({ messages, maxTokens }) {
       const variants = buildSiliconFlowRequestVariants({ model, messages, ...generation,
         max_tokens: Math.max(maxTokens || 0, generation.max_tokens) });
@@ -96,7 +102,7 @@ function siliconFlowProvider(config) {
           const text = body.choices?.[0]?.message?.content;
           if (!text) throw llmError("硅基流动响应中没有 message.content", { code: "empty" });
           return {
-            json: parseModelJson(text), text, provider: "siliconflow", model: body.model || model,
+            json: parseModelJson(text), text, provider, model: body.model || model,
             stop_reason: body.choices?.[0]?.finish_reason || null, usage: body.usage || null,
             thinking_tokens: body.usage?.completion_tokens_details?.reasoning_tokens ?? null
           };
@@ -111,6 +117,6 @@ function siliconFlowProvider(config) {
 
 export function createLlmClient(config = llmConfigFromEnv()) {
   if (config.provider === "anthropic") return anthropicProvider(config);
-  if (config.provider === "siliconflow") return siliconFlowProvider(config);
+  if (config.provider === "siliconflow" || config.provider === "gemini") return siliconFlowProvider(config);
   throw new Error(`Unknown LLM provider: ${config.provider}`);
 }
